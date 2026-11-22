@@ -305,6 +305,21 @@ function todoTags(t) {
   return `<span class="tag orange">${t.status === "doing" ? "进行中" : "待办"}</span>${t.priority === "high" ? '<span class="tag orange-solid">高优先</span>' : ""}${due}`;
 }
 
+function startHint(t) {
+  if (!state.data.source.canStartTodoInCodex || t.status !== "todo") return "";
+  const linked = session(t.sessionId);
+  const canOpenLinkedChat = linked?.agent === "codex" && linked.url;
+  const canOpenNewChat = !t.sessionId && project(t.projectId)?.roots.length > 0;
+  if (!canOpenLinkedChat && !canOpenNewChat) return "";
+  return canOpenLinkedChat ? "打开原对话并复制开始指令" : "打开项目的新对话并预填开始指令";
+}
+
+function startButton(t) {
+  const hint = startHint(t);
+  if (!hint) return "";
+  return `<button class="secondary todo-start" data-action="start-todo" data-id="${esc(t.id)}" aria-label="开始处理 ${esc(t.title)}" title="${hint}">开始</button>`;
+}
+
 function listModel() {
   const d = state.data;
   const inProject = (x) => !state.project || x.projectId === state.project;
@@ -457,7 +472,7 @@ function detailRow([kind, item]) {
     const sessionBtn = t.sessionId
       ? `<button class="icon-btn row-add" data-action="open" data-id="${esc(t.sessionId)}" title="打开关联会话：${esc(session(t.sessionId)?.title || "关联会话")}" aria-label="打开关联会话">${icon("message-square")}</button>`
       : "";
-    return `<li class="card-row is-todo ${done ? "is-done" : ""}"><button class="check ${done ? "done" : ""}" data-action="toggle-todo" data-id="${esc(t.id)}" aria-label="${done ? "重新打开" : "完成"}待办：${esc(t.title)}" title="${done ? "重新打开" : "完成"}"><span class="check-box">${done ? icon("check") : ""}</span></button><button class="card-row-title" data-action="edit-todo" data-id="${esc(t.id)}" title="编辑待办">${esc(t.title)}</button>${todoTags(t)}${
+    return `<li class="card-row is-todo ${done ? "is-done" : ""}"><button class="check ${done ? "done" : ""}" data-action="toggle-todo" data-id="${esc(t.id)}" aria-label="${done ? "重新打开" : "完成"}待办：${esc(t.title)}" title="${done ? "重新打开" : "完成"}"><span class="check-box">${done ? icon("check") : ""}</span></button><button class="card-row-title" data-action="edit-todo" data-id="${esc(t.id)}" title="编辑待办">${esc(t.title)}</button>${todoTags(t)}${startButton(t)}${
       dueTime || sessionBtn ? `<span class="row-end ${dueTime && !sessionBtn ? "keep-time" : ""}">${dueTime}${sessionBtn}</span>` : ""
     }</li>`;
   }
@@ -688,6 +703,18 @@ async function actionClick(event) {
       case "new-todo":
         showTodo(null, button.dataset.project, button.dataset.session);
         break;
+      case "start-todo": {
+        button.disabled = true;
+        try {
+          const opened = await request("/api/start-todo", { id });
+          toast(opened.prefilled
+            ? "已请求打开新对话。补充预填指令后发送。"
+            : "已复制开始指令。粘贴到原对话，补充要求后发送。");
+        } finally {
+          button.disabled = false;
+        }
+        break;
+      }
       case "edit-todo":
         showTodo(id);
         break;
