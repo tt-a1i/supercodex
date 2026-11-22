@@ -18,16 +18,16 @@ def launch(port=4318):
     def check():
         try:
             with urlopen(url + "/api/health", timeout=1) as response:
-                return json.load(response).get("service") == "codex-project-pulse"
+                return json.load(response).get("service") == "supercodex"
         except (URLError, TimeoutError, ValueError):
             return False
 
     if check():
         return {"url": url, "running": True}
-    directory = Path(os.environ.get("PULSE_DATA_DIR") or Path.home() / ".local/share/codex-project-pulse")
+    directory = Path(os.environ.get("SCX_DATA_DIR") or Path.home() / ".local/share/supercodex")
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (directory / "server.log").open("ab") as logfile:
-        process = subprocess.Popen([sys.executable, "-m", "project_pulse.server", "--port", str(port)], cwd=ROOT.parent, stdin=subprocess.DEVNULL, stdout=logfile, stderr=logfile, start_new_session=True)
+        process = subprocess.Popen([sys.executable, "-m", "supercodex.server", "--port", str(port)], cwd=ROOT.parent, stdin=subprocess.DEVNULL, stdout=logfile, stderr=logfile, start_new_session=True)
     for _ in range(30):
         if check():
             return {"url": url, "running": True}

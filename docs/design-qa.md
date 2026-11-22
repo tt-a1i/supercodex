@@ -1,4 +1,4 @@
-# Project Pulse 验收记录
+# SuperCodex 验收记录
 
 公开记录只保留匿名测试数据与技术结果，不包含真实项目名、聊天内容、用户截图或本机路径。
 
@@ -18,13 +18,13 @@
 
 会话行与项目卡会话预览在出现多个 agent 时加上来源（如“项目 · Claude Code · 刚刚”）；设置说明列出可读的数据源。布局不变。
 
-发布前检查：27 个 Python 数据与协议测试（新增 12 个：Claude Code 回合状态、git 仓库成组、并入 Codex 项目、超长末条、缺 Codex 时照常显示、magpie 只补其他 agent 且命令不执行、临时目录排除、按路径启动 MCP、全部清单版本一致）、2 个 Node 测试、3 个前端脚本语法检查通过；`claude plugin validate` 通过，`claude --plugin-dir <仓库> mcp list` 显示 `project_pulse` 已连接。
+发布前检查：27 个 Python 数据与协议测试（新增 12 个：Claude Code 回合状态、git 仓库成组、并入 Codex 项目、超长末条、缺 Codex 时照常显示、magpie 只补其他 agent 且命令不执行、临时目录排除、按路径启动 MCP、全部清单版本一致）、2 个 Node 测试、3 个前端脚本语法检查通过；`claude plugin validate` 通过，`claude --plugin-dir <仓库> mcp list` 显示 `supercodex` 已连接。
 
 本机 Chrome 预览（1280×860，真实数据只在本机查看，不留截图）：全部会话视图每行显示来源；项目总览卡片未变形，无横向溢出；Codex 项目的未读计数不因混入 Claude Code 会话变成未知。冷启动读取约 900 个 Claude Code 会话约 3 秒，之后刷新约 0.1 秒。原生 Codex / Claude 桌面入口未在本版验收。
 
 ## 0.1.11 — 2026-11-17
 
-本版不改变页面布局。入口图标改用浅 / 深色 PNG，服务器初始化与工具列表采用相同的当前未读状态；HTML 资源使用 `ui://project-pulse/dashboard-0.1.11.html`。
+本版不改变页面布局。入口图标改用浅 / 深色 PNG，服务器初始化与工具列表采用相同的当前未读状态；HTML 资源使用 `ui://supercodex/dashboard-0.1.11.html`。
 
 发布前检查：15 个 Python 数据与协议测试、2 个 Node 状态与 bridge 测试、4 个前端脚本语法检查通过。Python 测试包含临时目录搬迁启动、初始图标与工具图标一致及版本化 UI 资源验证。浅色未读 PNG 已直接查看，图形与蓝点完整、背景透明。GitHub 市场安装在仓库发布后执行，结果以 Release 记录为准。
 

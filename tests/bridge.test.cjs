@@ -16,7 +16,7 @@ test('native MCP bridge initializes before tools and passes mutations without lo
   };
   const win = {addEventListener:(name,fn)=>{listeners[name]=fn;}};
   ctx = vm.createContext({window:win,parent:host,setTimeout,clearTimeout,Map,Error,Promise,JSON,decodeURIComponent,Date});
-  vm.runInContext(fs.readFileSync(path.join(__dirname,'../src/project_pulse/web/mcp-bridge.js'),'utf8'),ctx);
+  vm.runInContext(fs.readFileSync(path.join(__dirname,'../src/supercodex/web/mcp-bridge.js'),'utf8'),ctx);
   const initial = await win.PulseHost.request('/api/bootstrap');
   assert.equal(initial.token,'mcp-host');
   assert.equal(initial.data.projects.length,0);

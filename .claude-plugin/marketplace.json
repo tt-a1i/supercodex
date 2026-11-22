@@ -1,12 +1,12 @@
 {
-  "name": "project-pulse",
+  "name": "supercodex",
   "owner": {
-    "name": "saber",
-    "url": "https://github.com/saberc8"
+    "name": "tt-a1i",
+    "url": "https://github.com/tt-a1i"
   },
   "plugins": [
     {
-      "name": "codex-project-pulse",
+      "name": "supercodex",
       "source": "./",
       "description": "Project dashboard for Codex, Claude Code and magpie sessions: activity, unread results and linked todos.",
       "category": "productivity"

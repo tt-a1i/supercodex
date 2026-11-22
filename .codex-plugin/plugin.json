@@ -1,14 +1,14 @@
 {
-  "name": "codex-project-pulse",
+  "name": "supercodex",
   "version": "0.2.2",
   "description": "A desktop plugin for project activity, unread results, and linked todos across Codex, Claude Code and magpie sessions.",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
   "requires_local_executor": true,
   "interface": {
-    "displayName": "Project Pulse · 项目总控台",
+    "displayName": "SuperCodex · 项目总控台",
     "shortDescription": "Codex 插件：项目进展、未读与待办",
-    "developerName": "saber",
+    "developerName": "tt-a1i",
     "category": "Productivity",
     "capabilities": [
       "Read",
@@ -25,10 +25,10 @@
     "logoDark": "./assets/icon-solid-dark.svg"
   },
   "author": {
-    "name": "saber",
-    "url": "https://github.com/saberc8"
+    "name": "tt-a1i",
+    "url": "https://github.com/tt-a1i"
   },
-  "homepage": "https://github.com/saberc8/codex-project-pulse",
-  "repository": "https://github.com/saberc8/codex-project-pulse",
+  "homepage": "https://github.com/tt-a1i/supercodex",
+  "repository": "https://github.com/tt-a1i/supercodex",
   "license": "MIT"
 }

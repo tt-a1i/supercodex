@@ -1,11 +1,11 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
-  "name": "codex-project-pulse",
+  "name": "supercodex",
   "version": "0.2.2",
   "description": "A desktop plugin for project activity, unread results, and linked todos across Codex, Claude Code and magpie sessions.",
   "author": {
-    "name": "saber",
-    "url": "https://github.com/saberc8"
+    "name": "tt-a1i",
+    "url": "https://github.com/tt-a1i"
   },
   "keywords": [
     "codex",
@@ -17,10 +17,10 @@
     "com.openai": {
       "requires_local_executor": true,
       "interface": {
-        "displayName": "Project Pulse · 项目总控台",
+        "displayName": "SuperCodex · 项目总控台",
         "shortDescription": "Codex 插件：项目进展、未读与待办",
         "longDescription": "Codex 项目管理插件：集中查看各项目的进行中会话和完成未读结果，管理绑定项目或会话的待办，点击回到原对话。项目与待办数据保存在本机。",
-        "developerName": "saber",
+        "developerName": "tt-a1i",
         "category": "Productivity",
         "capabilities": [
           "Read",
@@ -39,7 +39,7 @@
       }
     }
   },
-  "homepage": "https://github.com/saberc8/codex-project-pulse",
-  "repository": "https://github.com/saberc8/codex-project-pulse",
+  "homepage": "https://github.com/tt-a1i/supercodex",
+  "repository": "https://github.com/tt-a1i/supercodex",
   "license": "MIT"
 }

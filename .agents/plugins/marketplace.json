@@ -1,11 +1,11 @@
 {
-  "name": "project-pulse",
+  "name": "supercodex",
   "interface": {
-    "displayName": "Project Pulse"
+    "displayName": "SuperCodex"
   },
   "plugins": [
     {
-      "name": "codex-project-pulse",
+      "name": "supercodex",
       "source": {
         "source": "local",
         "path": "./"

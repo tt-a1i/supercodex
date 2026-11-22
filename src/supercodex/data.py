@@ -233,7 +233,7 @@ class CodexReader:
 
 class Store:
     def __init__(self, directory=None):
-        self.directory = Path(directory or os.environ.get("PULSE_DATA_DIR") or Path.home() / ".local/share/codex-project-pulse")
+        self.directory = Path(directory or os.environ.get("SCX_DATA_DIR") or Path.home() / ".local/share/supercodex")
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.path = self.directory / "pulse.sqlite3"
         with closing(self.connect()) as db:

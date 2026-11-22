@@ -32,7 +32,7 @@ class Service:
                 self.cache = self.reader.snapshot()
                 self.cache_at = time.time()
             snapshot = self.store.enrich(json.loads(json.dumps(self.cache)))
-            snapshot["source"]["canStartTodoInCodex"] = sys.platform == "darwin" and os.environ.get("PULSE_DISABLE_OPEN") != "1"
+            snapshot["source"]["canStartTodoInCodex"] = sys.platform == "darwin" and os.environ.get("SCX_DISABLE_OPEN") != "1"
             return snapshot
 
     def session(self, ident):
@@ -76,7 +76,7 @@ class Service:
         if todo["status"] != "todo":
             raise ValueError("请选择一条待开始的待办")
 
-        prompt = f"$project-pulse 请将待办 ID `{todo['id']}` 标为进行中，然后按下面的说明执行。\n\n"
+        prompt = f"$supercodex 请将待办 ID `{todo['id']}` 标为进行中，然后按下面的说明执行。\n\n"
         if not todo["sessionId"]:
             roots = next((p["roots"] for p in snapshot["projects"] if p["id"] == todo["projectId"]), ())
             root = next((path for path in roots if os.path.isabs(path) and os.path.isdir(path)), None)
@@ -106,7 +106,7 @@ class Service:
         """Codex chats open by URL; Claude Code resumes in Terminal; other agents return a command to copy."""
         if s.get("url"):
             command = ["open", s["url"]] if sys.platform == "darwin" else ["xdg-open", s["url"]]
-            if os.environ.get("PULSE_DISABLE_OPEN") == "1":
+            if os.environ.get("SCX_DISABLE_OPEN") == "1":
                 raise ValueError("此测试环境不打开原生应用")
             result = subprocess.run(command, capture_output=True, timeout=8, check=False)
             if result.returncode:
@@ -115,7 +115,7 @@ class Service:
         resume = self.reader.resume(s["id"]) if hasattr(self.reader, "resume") else None
         if not resume:
             raise ValueError("这个会话没有可用的打开方式")
-        launchable = resume["runnable"] and sys.platform == "darwin" and os.environ.get("PULSE_DISABLE_OPEN") != "1"
+        launchable = resume["runnable"] and sys.platform == "darwin" and os.environ.get("SCX_DISABLE_OPEN") != "1"
         if launchable and subprocess.run(terminal_command(resume["command"]), capture_output=True, timeout=8, check=False).returncode == 0:
             return {"ok": True, "dispatched": True, "command": resume["command"]}
         return {"ok": True, "dispatched": False, "command": resume["command"]}
@@ -163,7 +163,7 @@ def make_handler(service, token):
                 return self.send(403, {"error": "仅允许从本机面板访问"})
             try:
                 if path == "/api/health":
-                    return self.send(200, {"service": "codex-project-pulse", "version": __version__})
+                    return self.send(200, {"service": "supercodex", "version": __version__})
                 if path == "/api/bootstrap":
                     return self.send(200, {"token": token, "data": service.snapshot()})
                 if path == "/api/snapshot":
@@ -221,7 +221,7 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=4318)
     args = parser.parse_args()
     httpd = start(args.port)
-    print(f"Project Pulse: http://127.0.0.1:{httpd.server_port}", flush=True)
+    print(f"SuperCodex: http://127.0.0.1:{httpd.server_port}", flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

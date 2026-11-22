@@ -14,14 +14,14 @@
 - Added magpie: `magpie sessions --json`, refreshed in the background, adds the other agents it lists (Antigravity, OpenCode, Pi, Cursor…). Their resume commands are copied, never run.
 - Sessions of every agent join Codex projects by folder; other folders are grouped by their git repository. Scratch runs in system temp folders are not projects. Each session shows its agent.
 - Sources fail independently: a missing or unreadable agent is noted in settings without hiding the others. Only Codex has a read state, so other agents' sessions never make a project's unread count unknown.
-- Claude Code plugin: `.claude-plugin/plugin.json` and marketplace; `src/project_pulse/stdio_server.py` starts the MCP server by path for hosts without `cwd` (Claude Code, magpie library).
+- Claude Code plugin: `.claude-plugin/plugin.json` and marketplace; `src/supercodex/stdio_server.py` starts the MCP server by path for hosts without `cwd` (Claude Code, magpie library).
 - Fixed Codex data showing as unavailable while Codex was not running: a WAL database without `-wal`/`-shm` files is read as immutable.
 
 ## 0.1.11 — 2026-11-17
 
-First public release, based on the local Project Pulse plugin.
+First public release, based on the local SuperCodex plugin.
 
-- Added a GitHub-installable `project-pulse` marketplace and MIT license.
+- Added a GitHub-installable `supercodex` marketplace and MIT license.
 - Preserved the compact project dashboard, native-read-state inbox, linked todos and direct chat navigation.
 - Fixed initial MCP server fallback icons to reflect current unread state.
 - Exported light/dark entrypoint icons as 120×120 PNGs to try to avoid SVG template tinting. Native sidebar color and live refresh remain unverified; selected/outline-to-solid native switching is not implemented because no supported field has been found.

@@ -43,14 +43,14 @@ class Absent(Unavailable):
 
 
 def enabled_sources():
-    raw = os.environ.get("PULSE_SOURCES")
+    raw = os.environ.get("SCX_SOURCES")
     names = [s.strip() for s in raw.split(",")] if raw is not None else list(SOURCES)
     return [s for s in names if s in SOURCES]
 
 
 def window_seconds():
     try:
-        return max(1.0, float(os.environ.get("PULSE_DAYS", "30"))) * 86400
+        return max(1.0, float(os.environ.get("SCX_DAYS", "30"))) * 86400
     except ValueError:
         return 30 * 86400
 
@@ -67,14 +67,14 @@ def epoch(value):
 
 
 def magpie_home():
-    return Path(os.environ.get("PULSE_MAGPIE_HOME") or Path.home() / ".config" / "magpie")
+    return Path(os.environ.get("SCX_MAGPIE_HOME") or Path.home() / ".config" / "magpie")
 
 
 # ---------- Claude Code ----------
 
 def claude_dirs():
     """Claude Code config folders: CLAUDE_CONFIG_DIR, ~/.claude, and magpie's per-account folders."""
-    raw = os.environ.get("PULSE_CLAUDE_DIRS")
+    raw = os.environ.get("SCX_CLAUDE_DIRS")
     if raw is not None:
         candidates = [p for p in raw.split(os.pathsep) if p]
     else:
@@ -324,7 +324,7 @@ class ClaudeReader:
 # ---------- magpie ----------
 
 def magpie_binary():
-    configured = os.environ.get("PULSE_MAGPIE_BIN")
+    configured = os.environ.get("SCX_MAGPIE_BIN")
     if configured is not None:
         return configured or None
     found = shutil.which("magpie")
@@ -416,8 +416,8 @@ class MagpieReader:
 # ---------- all sources ----------
 
 def temp_roots():
-    """System temporary folders: scratch runs there are not projects (PULSE_SKIP_TEMP=0 keeps them)."""
-    if os.environ.get("PULSE_SKIP_TEMP") == "0":
+    """System temporary folders: scratch runs there are not projects (SCX_SKIP_TEMP=0 keeps them)."""
+    if os.environ.get("SCX_SKIP_TEMP") == "0":
         return []
     roots = {tempfile.gettempdir(), "/tmp", "/var/tmp", "/var/folders"}
     return sorted({os.path.realpath(r) for r in roots} | roots)

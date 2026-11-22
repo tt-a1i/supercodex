@@ -15,10 +15,10 @@ from unittest import mock
 REPO = Path(__file__).resolve().parents[1]
 SOURCE = REPO / "src"
 sys.path.insert(0, str(SOURCE))
-from project_pulse import __version__
-from project_pulse.agents import ClaudeReader, MagpieReader, MultiReader, epoch, terminal_command
-from project_pulse.data import CodexReader, Store, Unavailable
-from project_pulse.server import Service
+from supercodex import __version__
+from supercodex.agents import ClaudeReader, MagpieReader, MultiReader, epoch, terminal_command
+from supercodex.data import CodexReader, Store, Unavailable
+from supercodex.server import Service
 
 ISO = "2026-11-17T10:00:00.000Z"
 
@@ -48,9 +48,9 @@ class AgentsTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         # Never read the developer's real agents from tests.
-        self.env = mock.patch.dict(os.environ, {"PULSE_CLAUDE_DIRS": "", "PULSE_MAGPIE_BIN": "", "PULSE_DISABLE_OPEN": "1",
+        self.env = mock.patch.dict(os.environ, {"SCX_CLAUDE_DIRS": "", "SCX_MAGPIE_BIN": "", "SCX_DISABLE_OPEN": "1",
                                                     # Fixtures live in the temp folder, which is skipped by default.
-                                                    "PULSE_SKIP_TEMP": "0"})
+                                                    "SCX_SKIP_TEMP": "0"})
         self.env.start()
         self.codex_home = self.root / "codex"
         self.codex_home.mkdir()
@@ -179,7 +179,7 @@ class AgentsTest(unittest.TestCase):
         snap = service.snapshot(force=True)
         self.assertEqual([(s["id"], s["agentLabel"], s["status"]) for s in snap["sessions"]], [("magpie:antigravity:a1", "Antigravity", "unknown")])
         self.assertEqual(snap["projects"][0]["roots"], [str(self.repo)])
-        os.environ.pop("PULSE_DISABLE_OPEN")
+        os.environ.pop("SCX_DISABLE_OPEN")
         opened = service.action("open", {"id": "magpie:antigravity:a1"})
         self.assertEqual(opened, {"ok": True, "dispatched": False, "command": items[2]["resume"]})
 
@@ -194,7 +194,7 @@ class AgentsTest(unittest.TestCase):
     def test_scratch_runs_in_temp_folders_are_not_projects(self):
         cwd = str(self.repo)
         self.transcript(cwd, lambda s: [prompt(s, cwd, "临时探测"), answer(s, cwd, "ok")])
-        os.environ.pop("PULSE_SKIP_TEMP")
+        os.environ.pop("SCX_SKIP_TEMP")
         snap = self.reader().snapshot()
         self.assertEqual((snap["sessions"], snap["projects"]), ([], []))
         (self.codex_home / ".codex-global-state.json").write_text(json.dumps({"local-projects": {"p1": {"name": "Repo", "rootPaths": [cwd]}}}))
@@ -217,9 +217,9 @@ class AgentsTest(unittest.TestCase):
         shutil.copytree(REPO / "assets", installed / "assets")
         cwd = str(self.repo)
         sid = self.transcript(cwd, lambda s: [prompt(s, cwd, "from launcher"), answer(s, cwd, "ok")])
-        manifest = json.loads((REPO / ".claude-plugin/plugin.json").read_text())["mcpServers"]["project_pulse"]
+        manifest = json.loads((REPO / ".claude-plugin/plugin.json").read_text())["mcpServers"]["supercodex"]
         args = [a.replace("${CLAUDE_PLUGIN_ROOT}", str(installed)) for a in manifest["args"]]
-        env = {**os.environ, "CODEX_HOME": str(self.codex_home), "PULSE_DATA_DIR": str(self.root / "personal"), "PULSE_CLAUDE_DIRS": str(self.claude)}
+        env = {**os.environ, "CODEX_HOME": str(self.codex_home), "SCX_DATA_DIR": str(self.root / "personal"), "SCX_CLAUDE_DIRS": str(self.claude)}
         env.pop("PYTHONPATH", None)
         messages = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
                     {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_sessions", "arguments": {}}}]
@@ -233,7 +233,7 @@ class AgentsTest(unittest.TestCase):
     def test_every_manifest_and_the_ui_bridge_carry_one_version(self):
         versions = {name: json.loads((REPO / name).read_text())["version"] for name in ("plugin.json", ".codex-plugin/plugin.json", ".claude-plugin/plugin.json")}
         self.assertEqual(set(versions.values()), {__version__}, versions)
-        self.assertIn(f"version: '{__version__}'", (SOURCE / "project_pulse/web/mcp-bridge.js").read_text())
+        self.assertIn(f"version: '{__version__}'", (SOURCE / "supercodex/web/mcp-bridge.js").read_text())
         marketplace = json.loads((REPO / ".claude-plugin/marketplace.json").read_text())
         self.assertEqual(marketplace["plugins"][0]["name"], json.loads((REPO / ".claude-plugin/plugin.json").read_text())["name"])
 

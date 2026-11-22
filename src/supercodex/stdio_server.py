@@ -3,7 +3,7 @@
 Claude Code plugins, magpie's library and most MCP hosts launch a server as
 `command + args` without a `cwd` field. Run:
 
-    python3 <plugin root>/src/project_pulse/stdio_server.py
+    python3 <plugin root>/src/supercodex/stdio_server.py
 """
 import sys
 from pathlib import Path
@@ -14,7 +14,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:] = [p for p in sys.path if Path(p or ".").resolve() != HERE]
 sys.path.insert(0, str(HERE.parent))
 
-from project_pulse.mcp_server import main  # noqa: E402
+from supercodex.mcp_server import main  # noqa: E402
 
 if __name__ == "__main__":
     main()

@@ -1,4 +1,4 @@
-"""Run with python3 -m project_pulse from the src directory."""
+"""Run with python3 -m supercodex from the src directory."""
 import json
 
 from .launch import launch

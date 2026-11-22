@@ -21,16 +21,16 @@ from urllib.request import Request, urlopen
 REPO = Path(__file__).resolve().parents[1]
 SOURCE = REPO / "src"
 sys.path.insert(0, str(SOURCE))
-from project_pulse import __version__
-from project_pulse.data import CodexReader, Store, desktop_unread_index, display_title, project_for, status_of
-from project_pulse.server import Service, start
-from project_pulse.ui_resource import URI, MIME, resource
+from supercodex import __version__
+from supercodex.data import CodexReader, Store, desktop_unread_index, display_title, project_for, status_of
+from supercodex.server import Service, start
+from supercodex.ui_resource import URI, MIME, resource
 
 
 class PulseTest(unittest.TestCase):
     def setUp(self):
         # The Codex adapter is tested alone; never read the developer's other agents.
-        self.isolation = __import__('unittest.mock').mock.patch.dict(os.environ, {'PULSE_CLAUDE_DIRS': '', 'PULSE_MAGPIE_BIN': ''})
+        self.isolation = __import__('unittest.mock').mock.patch.dict(os.environ, {'SCX_CLAUDE_DIRS': '', 'SCX_MAGPIE_BIN': ''})
         self.isolation.start()
         self.addCleanup(self.isolation.stop)
         self.tmp = tempfile.TemporaryDirectory()
@@ -183,22 +183,22 @@ class PulseTest(unittest.TestCase):
         self.assertEqual(restarted.snapshot()['todos'],[])
 
     def test_todo_start_copies_the_exact_id_before_opening_the_linked_chat(self):
-        from project_pulse.mcp_server import call
+        from supercodex.mcp_server import call
 
         values = {"title": "Follow up", "projectId": "p1", "sessionId": "s1", "priority": "high", "dueDate": "2026-11-18"}
         todo = self.service.action("todo", values)
         other = self.service.action("todo", values)
         with (
-            patch("project_pulse.server.sys.platform", "darwin"),
-            patch.dict(os.environ, {"PULSE_DISABLE_OPEN": "0"}),
-            patch("project_pulse.server.subprocess.run", return_value=Mock(returncode=0)) as run,
+            patch("supercodex.server.sys.platform", "darwin"),
+            patch.dict(os.environ, {"SCX_DISABLE_OPEN": "0"}),
+            patch("supercodex.server.subprocess.run", return_value=Mock(returncode=0)) as run,
         ):
             opened = call(self.service, "dashboard_action", {"action": "start-todo", "values": {"id": todo["id"]}})
 
         self.assertTrue(opened["dispatched"])
         self.assertEqual([c.args[0] for c in run.call_args_list], [["/usr/bin/pbcopy"], ["open", "codex://threads/s1"]])
         prompt = run.call_args_list[0].kwargs["input"].decode("utf-8")
-        self.assertTrue(prompt.startswith("$project-pulse "))
+        self.assertTrue(prompt.startswith("$supercodex "))
         self.assertIn(f"`{todo['id']}` 标为进行中", prompt)
         self.assertNotIn(other["id"], prompt)
         self.assertEqual(call(self.service, "list_todos", {"id": todo["id"]}), {"todos": [todo]})
@@ -211,9 +211,9 @@ class PulseTest(unittest.TestCase):
     def test_todo_start_preserves_the_status_if_copy_or_open_fails(self):
         todo = self.service.action("todo", {"title": "Follow up", "projectId": "p1", "sessionId": "s1"})
         with (
-            patch("project_pulse.server.sys.platform", "darwin"),
-            patch.dict(os.environ, {"PULSE_DISABLE_OPEN": "0"}),
-            patch("project_pulse.server.subprocess.run") as run,
+            patch("supercodex.server.sys.platform", "darwin"),
+            patch.dict(os.environ, {"SCX_DISABLE_OPEN": "0"}),
+            patch("supercodex.server.subprocess.run") as run,
         ):
             run.side_effect = subprocess.CalledProcessError(1, "/usr/bin/pbcopy")
             with self.assertRaisesRegex(ValueError, "无法复制开始指令"):
@@ -229,7 +229,7 @@ class PulseTest(unittest.TestCase):
         self.assertEqual(self.service.snapshot()["todos"], [todo])
 
     def test_starting_a_project_only_todo_prefills_a_new_codex_chat(self):
-        from project_pulse.mcp_server import call
+        from supercodex.mcp_server import call
 
         root = self.root / "Project & 示例"
         root.mkdir()
@@ -240,9 +240,9 @@ class PulseTest(unittest.TestCase):
         todo = self.service.action("todo", {"title": "Plan export", "projectId": "p1"})
 
         with (
-            patch("project_pulse.server.sys.platform", "darwin"),
-            patch.dict(os.environ, {"PULSE_DISABLE_OPEN": "0"}),
-            patch("project_pulse.server.subprocess.run", return_value=Mock(returncode=0)) as run,
+            patch("supercodex.server.sys.platform", "darwin"),
+            patch.dict(os.environ, {"SCX_DISABLE_OPEN": "0"}),
+            patch("supercodex.server.subprocess.run", return_value=Mock(returncode=0)) as run,
         ):
             opened = call(self.service, "dashboard_action", {"action": "start-todo", "values": {"id": todo["id"]}})
 
@@ -258,7 +258,7 @@ class PulseTest(unittest.TestCase):
         self.assertEqual(call(self.service, "list_todos", {"id": todo["id"]}), {"todos": [todo]})
 
     def test_unread_badge_follows_desktop_reads_independent_of_turn_status(self):
-        from project_pulse.branding import has_unread
+        from supercodex.branding import has_unread
         path = self.home / '.codex-global-state.json'
         state = json.loads(path.read_text())
         index = state['electron-thread-read-state-v1']['unreadByIdentity']['account-a']
@@ -281,8 +281,8 @@ class PulseTest(unittest.TestCase):
         self.assertFalse(has_unread(snap))
 
     def test_entrypoint_icons_notify_only_when_visible_badge_changes(self):
-        from project_pulse.branding import icon
-        from project_pulse.mcp_server import EntrypointState
+        from supercodex.branding import icon
+        from supercodex.mcp_server import EntrypointState
         service = Mock()
         service.snapshot.side_effect = [
             {'unreadBadge': {'known': True, 'count': 0}},
@@ -346,15 +346,15 @@ class PulseTest(unittest.TestCase):
         self.assertEqual(done['status'],'done')
 
     def test_mcp_initialize_discovery_and_real_project_reads(self):
-        env={**os.environ,'CODEX_HOME':str(self.home),'PULSE_DATA_DIR':str(self.root/'personal')}
+        env={**os.environ,'CODEX_HOME':str(self.home),'SCX_DATA_DIR':str(self.root/'personal')}
         messages=[{'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2025-06-18'}},{'jsonrpc':'2.0','method':'notifications/initialized'}, {'jsonrpc':'2.0','id':2,'method':'tools/list'}, {'jsonrpc':'2.0','id':3,'method':'tools/call','params':{'name':'list_projects','arguments':{}}}, {'jsonrpc':'2.0','id':4,'method':'tools/call','params':{'name':'list_sessions','arguments':{'status':'unread'}}}]
         # Exercise the actual manifest from a relocated package with spaces in
         # its path. No original source directory or compatibility symlink exists.
         installed = self.root / 'relocated plugin'
         shutil.copytree(SOURCE, installed / 'src', ignore=shutil.ignore_patterns('__pycache__'))
         shutil.copytree(REPO / 'assets', installed / 'assets')
-        config = json.loads((REPO / 'mcp.json').read_text())['mcpServers']['project_pulse']
-        legacy = json.loads((REPO / '.mcp.json').read_text())['mcpServers']['project_pulse']
+        config = json.loads((REPO / 'mcp.json').read_text())['mcpServers']['supercodex']
+        legacy = json.loads((REPO / '.mcp.json').read_text())['mcpServers']['supercodex']
         self.assertEqual((config['args'], config['cwd']), (legacy['args'], legacy['cwd']))
         env.pop('PYTHONPATH', None)
         proc=subprocess.run([sys.executable, *config['args']],cwd=config['cwd'].replace('${PLUGIN_ROOT}', str(installed)),input='\n'.join(json.dumps(m) for m in messages)+'\n',text=True,capture_output=True,env=env,timeout=10)
@@ -378,13 +378,13 @@ class PulseTest(unittest.TestCase):
         installed = self.root / 'upgrade plugin'
         shutil.copytree(SOURCE, installed / 'src', ignore=shutil.ignore_patterns('__pycache__'))
         shutil.copytree(REPO / 'assets', installed / 'assets')
-        env = {**os.environ, 'CODEX_HOME': str(self.home), 'PULSE_DATA_DIR': str(self.root / 'personal'),
+        env = {**os.environ, 'CODEX_HOME': str(self.home), 'SCX_DATA_DIR': str(self.root / 'personal'),
                'PYTHONDONTWRITEBYTECODE': '1'}
         env.pop('PYTHONPATH', None)
-        previous_uri = 'ui://project-pulse/dashboard.html'
+        previous_uri = 'ui://supercodex/dashboard.html'
         for version in (__version__, '99.0.0'):
-            (installed / 'src/project_pulse/__init__.py').write_text(f'__version__ = "{version}"\n')
-            expected_uri = f'ui://project-pulse/dashboard-{version}.html'
+            (installed / 'src/supercodex/__init__.py').write_text(f'__version__ = "{version}"\n')
+            expected_uri = f'ui://supercodex/dashboard-{version}.html'
             messages = [
                 {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2025-11-25'}},
                 {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'},
@@ -392,7 +392,7 @@ class PulseTest(unittest.TestCase):
                 {'jsonrpc': '2.0', 'id': 4, 'method': 'resources/read', 'params': {'uri': expected_uri}},
                 {'jsonrpc': '2.0', 'id': 5, 'method': 'resources/read', 'params': {'uri': previous_uri}},
             ]
-            proc = subprocess.run([sys.executable, '-B', '-m', 'project_pulse.mcp_server'],
+            proc = subprocess.run([sys.executable, '-B', '-m', 'supercodex.mcp_server'],
                                   cwd=installed / 'src', env=env, text=True, capture_output=True, timeout=10,
                                   input='\n'.join(json.dumps(m) for m in messages) + '\n')
             self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -403,7 +403,7 @@ class PulseTest(unittest.TestCase):
             self.assertEqual(replies[3]['result']['resources'][0]['uri'], expected_uri)
             ui = replies[4]['result']['contents'][0]
             self.assertEqual(ui['uri'], expected_uri)
-            self.assertIn(f'name="project-pulse-version" content="{version}"', ui['text'])
+            self.assertIn(f'name="supercodex-version" content="{version}"', ui['text'])
             self.assertIn('class="top-nav"', ui['text'])
             self.assertNotIn('class="sidebar"', ui['text'])
             self.assertIn('error', replies[5])
@@ -423,13 +423,13 @@ class PulseTest(unittest.TestCase):
         # vendor code can leave native selects or break form initialization.
         for name in ['vendor/tom-select.complete.min.js', 'vendor/flatpickr.min.js',
                      'vendor/flatpickr-zh.js', 'components.js', 'components.css']:
-            content = (SOURCE / 'project_pulse' / 'web' / name).read_text()
+            content = (SOURCE / 'supercodex' / 'web' / name).read_text()
             self.assertIn(content.replace('</script', '<\\/script'), ui['text'])
         self.assertNotIn('projectId":"p1',ui['text'])
         self.assertIn('--canvas: #ffffff',ui['text'])
 
     def test_native_app_tools_use_same_persistent_store(self):
-        from project_pulse.mcp_server import call
+        from supercodex.mcp_server import call
         t=call(self.service,'dashboard_action',{'action':'todo','values':{'title':'Native todo','projectId':'p1','sessionId':'s1'}})
         snap=call(self.service,'dashboard_snapshot',{})
         self.assertEqual(snap['todos'][0]['id'],t['id'])

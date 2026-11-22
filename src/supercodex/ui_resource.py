@@ -9,7 +9,7 @@ from .branding import ASSETS
 ROOT = Path(__file__).resolve().parent / 'web'
 # Hosts cache entrypoint HTML separately from the installed plugin. A new
 # release must advertise a new resource identity to avoid reusing an old UI.
-URI = f'ui://project-pulse/dashboard-{__version__}.html'
+URI = f'ui://supercodex/dashboard-{__version__}.html'
 MIME = 'text/html;profile=mcp-app'
 
 
@@ -18,7 +18,7 @@ def resource():
     css = '\n'.join((ROOT / name).read_text() for name in ['vendor/tom-select.css', 'vendor/flatpickr.min.css', 'tokens.css', 'style.css', 'components.css'])
     css = re.sub(r'@import\s+url\([^)]*\);', '', css)
     html = re.sub(r'<link rel="stylesheet" href="[^"]+"\s*/>', '', html)
-    html = html.replace('</head>', f'<meta name="project-pulse-version" content="{__version__}">' + '<style>' + css + '</style></head>')
+    html = html.replace('</head>', f'<meta name="supercodex-version" content="{__version__}">' + '<style>' + css + '</style></head>')
     # The normal browser page stays unchanged. Only the resource uses host RPC.
     html = re.sub(r'<script src="([^"]+)" defer></script>', '', html)
     scripts = []

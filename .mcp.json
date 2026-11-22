@@ -1,10 +1,10 @@
 {
   "mcpServers": {
-    "project_pulse": {
+    "supercodex": {
       "command": "python3",
       "args": [
         "-m",
-        "project_pulse.mcp_server"
+        "supercodex.mcp_server"
       ],
       "cwd": "${PLUGIN_ROOT}/src"
     }

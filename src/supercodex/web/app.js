@@ -264,7 +264,7 @@ function navigation() {
   const d = state.data;
   const hasBadge =
     !state.error && d.unreadBadge?.known && d.unreadBadge.count > 0;
-  return `<header class="top-nav"><button class="brand-home" data-action="nav" data-view="overview" title="${hasBadge ? `${d.unreadBadge.count} 个未读会话` : "回到总览"}"><span class="nav-brand" aria-hidden="true"><span class="brand-mark"></span>${hasBadge ? '<span class="unread-indicator"></span>' : ""}</span><span class="brand-wordmark">Project Pulse</span></button><div class="header-actions"><span class="sync-label" title="最近同步时间">${relative(d.source.updatedAt)}同步</span><button class="icon-btn ${state.manualSync ? "spinning" : ""}" data-action="refresh" aria-label="刷新项目状态" title="刷新 (R)">${icon("refresh-cw")}</button><button class="icon-btn" data-action="settings" aria-label="连接与数据设置" title="连接与数据">${icon("sliders-horizontal")}</button><button class="primary" data-action="new-todo" aria-label="新建待办" title="新建待办 (N)" ${state.project ? `data-project="${esc(state.project)}"` : ""}>${icon("plus")}<span>新建待办</span></button></div></header>`;
+  return `<header class="top-nav"><button class="brand-home" data-action="nav" data-view="overview" title="${hasBadge ? `${d.unreadBadge.count} 个未读会话` : "回到总览"}"><span class="nav-brand" aria-hidden="true"><span class="brand-mark"></span>${hasBadge ? '<span class="unread-indicator"></span>' : ""}</span><span class="brand-wordmark">SuperCodex</span></button><div class="header-actions"><span class="sync-label" title="最近同步时间">${relative(d.source.updatedAt)}同步</span><button class="icon-btn ${state.manualSync ? "spinning" : ""}" data-action="refresh" aria-label="刷新项目状态" title="刷新 (R)">${icon("refresh-cw")}</button><button class="icon-btn" data-action="settings" aria-label="连接与数据设置" title="连接与数据">${icon("sliders-horizontal")}</button><button class="primary" data-action="new-todo" aria-label="新建待办" title="新建待办 (N)" ${state.project ? `data-project="${esc(state.project)}"` : ""}>${icon("plus")}<span>新建待办</span></button></div></header>`;
 }
 
 function projectMasthead(p) {
@@ -527,7 +527,7 @@ function render() {
   PulseBrand.update(state.data, Boolean(state.error));
   const focus = rememberFocus();
   if (!state.data) {
-    app.innerHTML = `<div class="boot"><span class="brand-mark boot-logo" aria-label="Project Pulse"></span><p>${esc(state.error || "正在读取本机项目状态…")}</p>${state.error ? '<button class="secondary" data-action="refresh">重试连接</button>' : ""}</div>`;
+    app.innerHTML = `<div class="boot"><span class="brand-mark boot-logo" aria-label="SuperCodex"></span><p>${esc(state.error || "正在读取本机项目状态…")}</p>${state.error ? '<button class="secondary" data-action="refresh">重试连接</button>' : ""}</div>`;
     icons();
     return;
   }
@@ -763,7 +763,7 @@ async function actionClick(event) {
         );
         const link = document.createElement("a");
         link.href = url;
-        link.download = `project-pulse-${today()}.json`;
+        link.download = `supercodex-${today()}.json`;
         link.click();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
         toast("待办清单已导出");
