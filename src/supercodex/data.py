@@ -142,6 +142,8 @@ class CodexReader:
         try:
             global_path = self.home / ".codex-global-state.json"
             state = json.loads(global_path.read_text()) if global_path.exists() else {}
+            if not isinstance(state, dict):
+                raise Unavailable("Codex 全局状态格式已变化")
             desktop_read = desktop_unread_index(state)
             names = {}
             index_path = self.home / 'session_index.jsonl'
@@ -149,10 +151,13 @@ class CodexReader:
                 for line in index_path.read_text().splitlines():
                     try:
                         entry = json.loads(line)
-                        if entry.get('id') and entry.get('thread_name'):
+                        if isinstance(entry, dict) and isinstance(entry.get('id'), str) and isinstance(entry.get('thread_name'), str):
                             names[entry['id']] = entry['thread_name']
-                    except (ValueError, AttributeError):
+                    except ValueError:
                         continue  # An append may be partially written during polling.
+            assignments = state.get("thread-project-assignments", {})
+            if not isinstance(assignments, dict):
+                assignments = {}
             with closing(readonly(self.state_path())) as db:
                 columns = {r[1] for r in db.execute("PRAGMA table_info(threads)")}
                 if not {"id", "cwd", "title", "updated_at", "archived"} <= columns:
@@ -169,7 +174,7 @@ class CodexReader:
                     # Older versions encoded subagents in source, without agent_path.
                     if 'subagent' in str(row.get("source", "")).lower():
                         continue
-                    project_id = project_for(row, projects, state.get("thread-project-assignments", {}), migration)
+                    project_id = project_for(row, projects, assignments, migration)
                     if not project_id:
                         continue
                     turn = history.execute("SELECT turn_id,status,started_at,completed_at FROM thread_turns WHERE thread_id=? ORDER BY rollout_ordinal DESC LIMIT 1", (row["id"],)).fetchone()
@@ -199,16 +204,25 @@ class CodexReader:
                 "scope": "当前电脑 · 已导入的本地项目 · 未归档主会话",
                 "limitations": ["通过本机只读适配器接入；Codex 升级后可能需要适配。", "未读跟随桌面阅读状态；无法确定账号或主机时显示未知，不使用历史数据库标记推断。", "未接入云端与远程主机。运行中状态暂不能细分为等待审批或等待输入。", "长时间没有活动的运行记录显示为状态未知，不将会话结束等同于项目完成。"],
             }}
-        except (sqlite3.Error, ValueError, OSError, KeyError) as exc:
+        except (sqlite3.Error, ValueError, TypeError, OSError, KeyError) as exc:
             raise Unavailable("本机 Codex 数据暂不可读取：" + str(exc)) from exc
 
     def _projects(self, db, state):
+        projects, migration = [], {}
         local = state.get("local-projects", {})
-        migration = {}
-        for host, mapping in state.get("app-server-project-id-by-legacy-project-id-by-host", {}).items():
-            if host == f"local:{self.home}":
-                migration.update({native: legacy for legacy, native in mapping.items()})
-        projects = [{"id": key, "name": p.get("name", key), "roots": [os.path.normpath(r) for r in p.get("rootPaths", [])]} for key, p in local.items()]
+        if not isinstance(local, dict):
+            raise Unavailable("Codex 项目数据结构已变化")
+        mappings = state.get("app-server-project-id-by-legacy-project-id-by-host", {})
+        if isinstance(mappings, dict):
+            for host, mapping in mappings.items():
+                if host == f"local:{self.home}" and isinstance(mapping, dict):
+                    migration.update({native: legacy for legacy, native in mapping.items()})
+        for key, project in local.items():
+            if not isinstance(key, str) or not isinstance(project, dict):
+                continue  # skip one malformed project entry, keep the rest
+            roots = [os.path.normpath(root) for root in project.get("rootPaths", []) if isinstance(root, str)]
+            name = project.get("name") if isinstance(project.get("name"), str) else key
+            projects.append({"id": key, "name": name, "roots": roots})
         if not projects:
             try:
                 projects = [{"id": r["id"], "name": r["name"], "roots": [v[0] for v in db.execute("SELECT path FROM project_roots WHERE project_id=? ORDER BY position", (r["id"],))]} for r in db.execute("SELECT id,name FROM projects ORDER BY position")]
@@ -281,39 +295,66 @@ class Store:
         return {"id": r["id"], "title": r["title"], "projectId": r["project_id"], "sessionId": r["session_id"], "priority": r["priority"], "dueDate": r["due_date"], "status": r["status"], "createdAt": r["created_at"], "updatedAt": r["updated_at"]}
 
     def save_todo(self, values, snapshot, todo_id=None):
-        old = None
+        if not isinstance(values, dict):
+            raise ValueError("待办内容格式无效")
+        for field in ("id", "title", "projectId", "priority", "status"):
+            if field in values and not isinstance(values[field], str):
+                raise ValueError("待办字段格式无效")
+        for field in ("sessionId", "dueDate"):
+            if values.get(field) is not None and not isinstance(values[field], str):
+                raise ValueError("待办字段格式无效")
+        if todo_id is not None and not isinstance(todo_id, str):
+            raise ValueError("待办 ID 无效")
         with closing(self.connect()) as db:
-            if todo_id:
-                r = db.execute("SELECT * FROM todos WHERE id=?", (todo_id,)).fetchone()
-                if not r:
-                    raise ValueError("待办不存在")
-                old = self.todo_row(r)
-            v = {**(old or {}), **values}
-            title = str(v.get("title", "")).strip()
-            if not title or len(title) > 240:
-                raise ValueError("待办标题需要 1–240 个字符")
-            retained_project = old and old['projectId'] == v.get('projectId')
-            if not retained_project and v.get("projectId") not in {p["id"] for p in snapshot["projects"]}:
-                raise ValueError("请选择已导入的项目")
-            session = v.get("sessionId") or None
-            retained_session = old and retained_project and old['sessionId'] == session
-            if session and not retained_session and not any(s["id"] == session and s["projectId"] == v["projectId"] for s in snapshot["sessions"]):
-                raise ValueError("绑定的会话必须属于所选项目")
-            priority, status = v.get("priority", "normal"), v.get("status", "todo")
-            if priority not in ("high", "normal", "low") or status not in ("todo", "doing", "done"):
-                raise ValueError("待办优先级或状态无效")
-            due = v.get("dueDate") or None
-            if due:
-                from datetime import date
+            db.isolation_level = None
+            # Lock before reading so concurrent edits merge instead of losing one.
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                old = None
+                if todo_id:
+                    r = db.execute("SELECT * FROM todos WHERE id=?", (todo_id,)).fetchone()
+                    if not r:
+                        raise ValueError("待办不存在")
+                    old = self.todo_row(r)
+                v = {**(old or {}), **values}
+                raw_title = v.get("title")
+                if not isinstance(raw_title, str):
+                    raise ValueError("待办标题需要 1–240 个字符")
+                title = raw_title.strip()
+                if not title or len(title) > 240:
+                    raise ValueError("待办标题需要 1–240 个字符")
+                project_id = v.get("projectId")
+                if not isinstance(project_id, str) or not project_id:
+                    raise ValueError("请选择已导入的项目")
+                retained_project = old and old['projectId'] == project_id
+                if not retained_project and project_id not in {p["id"] for p in snapshot["projects"]}:
+                    raise ValueError("请选择已导入的项目")
+                session = v.get("sessionId") or None
+                retained_session = old and retained_project and old['sessionId'] == session
+                if session and not retained_session and not any(s["id"] == session and s["projectId"] == project_id for s in snapshot["sessions"]):
+                    raise ValueError("绑定的会话必须属于所选项目")
+                priority, status = v.get("priority", "normal"), v.get("status", "todo")
+                if priority not in ("high", "normal", "low") or status not in ("todo", "doing", "done"):
+                    raise ValueError("待办优先级或状态无效")
+                due = v.get("dueDate") or None
+                if due:
+                    from datetime import date
+                    try:
+                        if date.fromisoformat(due).isoformat() != due:
+                            raise ValueError()
+                    except (ValueError, TypeError):
+                        raise ValueError("截止日期格式应为 YYYY-MM-DD")
+                ident, now = todo_id or str(uuid.uuid4()), time.time()
+                db.execute("INSERT OR REPLACE INTO todos VALUES (?,?,?,?,?,?,?,?,?)", (ident, title, project_id, session, priority, due, status, old["createdAt"] if old else now, now))
+                row = self.todo_row(db.execute("SELECT * FROM todos WHERE id=?", (ident,)).fetchone())
+                db.execute("COMMIT")
+                return row
+            except BaseException:
                 try:
-                    if date.fromisoformat(due).isoformat() != due:
-                        raise ValueError()
-                except (ValueError, TypeError):
-                    raise ValueError("截止日期格式应为 YYYY-MM-DD")
-            ident, now = todo_id or str(uuid.uuid4()), time.time()
-            db.execute("INSERT OR REPLACE INTO todos VALUES (?,?,?,?,?,?,?,?,?)", (ident, title, v["projectId"], session, priority, due, status, old["createdAt"] if old else now, now))
-            db.commit()
-            return self.todo_row(db.execute("SELECT * FROM todos WHERE id=?", (ident,)).fetchone())
+                    db.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
 
     def delete_todo(self, todo_id):
         with closing(self.connect()) as db:

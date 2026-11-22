@@ -30,7 +30,7 @@ from supercodex.ui_resource import URI, MIME, resource
 class PulseTest(unittest.TestCase):
     def setUp(self):
         # The Codex adapter is tested alone; never read the developer's other agents.
-        self.isolation = __import__('unittest.mock').mock.patch.dict(os.environ, {'SCX_CLAUDE_DIRS': '', 'SCX_MAGPIE_BIN': ''})
+        self.isolation = __import__('unittest.mock').mock.patch.dict(os.environ, {'SCX_CLAUDE_DIRS': '', 'SCX_MAGPIE_BIN': '', 'SCX_SOURCES': 'codex'})
         self.isolation.start()
         self.addCleanup(self.isolation.stop)
         self.tmp = tempfile.TemporaryDirectory()
@@ -437,6 +437,121 @@ class PulseTest(unittest.TestCase):
         self.assertEqual(detail['result']['text'],'Final answer')
         call(self.service,'dashboard_action',{'action':'delete-todo','values':{'id':t['id']}})
         self.assertEqual(call(self.service,'dashboard_snapshot',{})['todos'],[])
+
+    def test_launch_reuses_only_the_same_service_version(self):
+        from supercodex import launch as launch_module
+
+        class Response:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, *args):
+                return json.dumps(self.payload).encode()
+
+        same = {'service': 'supercodex', 'version': __version__}
+        with patch.object(launch_module, 'urlopen', return_value=Response(same)):
+            self.assertEqual(launch_module.launch(45999), {'url': 'http://127.0.0.1:45999', 'running': True})
+        stale = {'service': 'supercodex', 'version': '0.0.1'}
+        with patch.object(launch_module, 'urlopen', return_value=Response(stale)):
+            with self.assertRaises(RuntimeError) as caught:
+                launch_module.launch(45999)
+        self.assertIn('0.0.1', str(caught.exception))
+        self.assertIn(__version__, str(caught.exception))
+
+    def test_unread_watcher_survives_store_errors_and_keeps_polling(self):
+        from supercodex.mcp_server import EntrypointState
+        service = Mock()
+        service.snapshot.side_effect = [
+            {'unreadBadge': {'known': True, 'count': 1}},
+            sqlite3.OperationalError('database is locked'),
+            {'unreadBadge': {'known': True, 'count': 2}},
+            {'unreadBadge': {'known': True, 'count': 2}},
+        ]
+        state = EntrypointState(service)
+        self.assertEqual(state.read(), (True, False))
+        stop, send = Mock(), Mock()
+        stop.wait.side_effect = [False, False, False, True]
+        state.watch(stop, send)
+        self.assertEqual(service.snapshot.call_count, 4)
+        self.assertEqual(send.call_count, 2)
+        self.assertTrue(all(call.args[0]['method'] == 'notifications/tools/list_changed' for call in send.call_args_list))
+
+    def test_todo_field_types_are_validated_and_concurrent_edits_do_not_lose_changes(self):
+        for values in ({'title': 123, 'projectId': 'p1'}, {'title': 'x', 'projectId': True},
+                       {'id': 123, 'title': 'x', 'projectId': 'p1'}):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                self.service.action('todo', values)
+        todo = self.service.action('todo', {'title': '并发编辑', 'projectId': 'p1'})
+        snapshot = self.service.snapshot()
+        barrier, failures = threading.Barrier(2), []
+
+        def edit(values):
+            try:
+                barrier.wait(timeout=5)
+                self.store.save_todo(values, snapshot, todo['id'])
+            except Exception as exc:  # noqa: BLE001 - recorded for the assertion
+                failures.append(exc)
+
+        workers = [threading.Thread(target=edit, args=({'status': 'doing'},)),
+                   threading.Thread(target=edit, args=({'priority': 'high'},))]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=10)
+        self.assertEqual(failures, [])
+        saved = next(t for t in self.service.snapshot(force=True)['todos'] if t['id'] == todo['id'])
+        self.assertEqual((saved['status'], saved['priority']), ('doing', 'high'))
+
+    def test_http_rejects_non_string_todo_fields_and_reports_brand_version(self):
+        httpd = start(0, self.service)
+        worker = threading.Thread(target=httpd.serve_forever, daemon=True)
+        worker.start()
+        url = f'http://127.0.0.1:{httpd.server_port}'
+        try:
+            with urlopen(url + '/api/health') as response:
+                self.assertTrue(response.headers['Server'].startswith(f'SuperCodex/{__version__}'))
+                self.assertEqual(json.load(response)['version'], __version__)
+            with urlopen(url + '/api/bootstrap') as response:
+                boot = json.load(response)
+            body = json.dumps({'title': 123, 'projectId': 'p1'}).encode()
+            with self.assertRaises(HTTPError) as caught:
+                urlopen(Request(url + '/api/todo', data=body,
+                                headers={'Content-Type': 'application/json', 'X-Pulse-Token': boot['token']}))
+            self.assertEqual(caught.exception.code, 400)
+            caught.exception.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            worker.join()
+
+    def test_mcp_parse_errors_are_32700_and_non_string_filters_are_tool_errors(self):
+        env = {**os.environ, 'CODEX_HOME': str(self.home), 'SCX_DATA_DIR': str(self.root / 'personal'),
+               'SCX_CLAUDE_DIRS': '', 'SCX_MAGPIE_BIN': '', 'PYTHONPATH': str(SOURCE)}
+        messages = [
+            'not json',
+            {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2025-06-18'}},
+            {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call',
+             'params': {'name': 'list_sessions', 'arguments': {'projectId': True}}},
+            {'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call',
+             'params': {'name': 'list_todos', 'arguments': {'sessionId': 5}}},
+        ]
+        proc = subprocess.run([sys.executable, '-m', 'supercodex.mcp_server'], cwd=SOURCE, env=env,
+                              text=True, capture_output=True, timeout=10,
+                              input='\n'.join(m if isinstance(m, str) else json.dumps(m) for m in messages) + '\n')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        replies = [json.loads(line) for line in proc.stdout.splitlines()]
+        self.assertEqual(replies[0]['error']['code'], -32700)
+        self.assertIsNone(replies[0]['id'])
+        self.assertTrue(replies[2]['result']['isError'])
+        self.assertIn('projectId', replies[2]['result']['content'][0]['text'])
+        self.assertNotIn('error', replies[2])
+        self.assertTrue(replies[3]['result']['isError'])
 
 
 if __name__=='__main__':

@@ -9,18 +9,30 @@ from pathlib import Path
 from urllib.error import URLError
 from urllib.request import urlopen
 
+from . import __version__
+
 ROOT = Path(__file__).resolve().parent
 
 
 def launch(port=4318):
     url = f"http://127.0.0.1:{port}"
 
-    def check():
+    def health():
         try:
             with urlopen(url + "/api/health", timeout=1) as response:
-                return json.load(response).get("service") == "supercodex"
+                data = json.load(response)
         except (URLError, TimeoutError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def check():
+        data = health()
+        if not data or data.get("service") != "supercodex":
             return False
+        if data.get("version") != __version__:
+            running = data.get("version") or "未知版本"
+            raise RuntimeError(f"端口 {port} 上正在运行 SuperCodex {running}，当前版本为 {__version__}；请先退出旧实例再重试")
+        return True
 
     if check():
         return {"url": url, "running": True}

@@ -16,6 +16,7 @@ REPO = Path(__file__).resolve().parents[1]
 SOURCE = REPO / "src"
 sys.path.insert(0, str(SOURCE))
 from supercodex import __version__
+from supercodex import agents as agents_module
 from supercodex.agents import ClaudeReader, MagpieReader, MultiReader, epoch, terminal_command
 from supercodex.data import CodexReader, Store, Unavailable
 from supercodex.server import Service
@@ -49,11 +50,14 @@ class AgentsTest(unittest.TestCase):
         self.root = Path(self.tmp.name)
         # Never read the developer's real agents from tests.
         self.env = mock.patch.dict(os.environ, {"SCX_CLAUDE_DIRS": "", "SCX_MAGPIE_BIN": "", "SCX_DISABLE_OPEN": "1",
+                                                    "SCX_SOURCES": "codex,claude,magpie",
                                                     # Fixtures live in the temp folder, which is skipped by default.
                                                     "SCX_SKIP_TEMP": "0"})
         self.env.start()
         self.codex_home = self.root / "codex"
         self.codex_home.mkdir()
+        self.fake_home = self.root / "home"
+        self.fake_home.mkdir()
         self.claude = self.root / "claude-config"
         (self.claude / "projects").mkdir(parents=True)
         self.repo = self.root / "repo"
@@ -78,6 +82,107 @@ class AgentsTest(unittest.TestCase):
 
     def reader(self, codex=None, others=None):
         return MultiReader(codex=codex or CodexReader(self.codex_home), others=others if others is not None else [ClaudeReader([self.claude])])
+
+    def external(self, ident, cwd, updated=1):
+        return {"id": ident, "cwd": str(cwd), "title": ident, "status": "unknown", "nativeStatus": None,
+                "turnId": None, "updatedAt": updated, "completedAt": None, "startedAt": None}
+
+    def stub_reader(self, rows, agent="antigravity", label="Antigravity"):
+        class Stub:
+            def sessions(self, now):
+                return rows
+
+            def result(self, session_id):
+                return {"text": "stub answer", "truncated": False}
+
+            def resume(self, session_id):
+                return {"command": "stub resume", "runnable": False}
+        Stub.agent, Stub.label, Stub.limitation = agent, label, "测试来源"
+        return Stub()
+
+    def test_home_and_root_workdirs_are_not_projects(self):
+        home_cwd, root_cwd = str(self.fake_home), "/"
+        self.transcript(home_cwd, lambda s: [prompt(s, home_cwd, "home"), answer(s, home_cwd, "ok")])
+        self.transcript(root_cwd, lambda s: [prompt(s, root_cwd, "root"), answer(s, root_cwd, "ok")])
+        kept = self.transcript(str(self.repo), lambda s: [prompt(s, str(self.repo), "repo"), answer(s, str(self.repo), "ok")])
+        with mock.patch.object(Path, "home", return_value=self.fake_home):
+            snap = self.reader().snapshot()
+        self.assertEqual([s["id"] for s in snap["sessions"]], [f"claude:{kept}"])
+        self.assertEqual([p["roots"] for p in snap["projects"]], [[str(self.repo)]])
+
+    def test_auto_project_never_swallows_a_child_repository(self):
+        rows = [self.external("antigravity:parent", self.root, 2), self.external("antigravity:child", self.repo / "pkg", 1)]
+        first = self.reader(others=[self.stub_reader(rows)]).snapshot()
+        second = self.reader(others=[self.stub_reader(list(reversed(rows)))]).snapshot()
+        for snap in (first, second):
+            by_id = {s["id"]: s for s in snap["sessions"]}
+            self.assertNotEqual(by_id["antigravity:parent"]["projectId"], by_id["antigravity:child"]["projectId"])
+            self.assertEqual({tuple(p["roots"]) for p in snap["projects"]},
+                             {(str(self.root),), (str(self.repo),)})
+        self.assertEqual({p["id"] for p in first["projects"]}, {p["id"] for p in second["projects"]})
+
+    def test_malformed_source_is_isolated_from_working_sources(self):
+        class Broken:
+            agent, label, limitation = "broken", "Broken", "测试来源"
+
+            def sessions(self, now):
+                raise TypeError("unexpected schema")
+
+            def result(self, session_id):
+                raise AssertionError("unused")
+
+            def resume(self, session_id):
+                raise AssertionError("unused")
+
+        good = self.stub_reader([self.external("antigravity:good", self.repo, 1)])
+        snap = self.reader(others=[Broken(), good]).snapshot()
+        self.assertEqual([s["id"] for s in snap["sessions"]], ["antigravity:good"])
+        self.assertEqual([(s["id"], s["ok"]) for s in snap["source"]["sources"]], [("broken", False), ("antigravity", True)])
+        self.assertIn("Broken 暂不可读取：unexpected schema", snap["source"]["limitations"])
+
+    def test_malformed_claude_records_are_skipped_per_record(self):
+        cwd = str(self.repo)
+        good = self.transcript(cwd, lambda s: [prompt(s, cwd, "正常"), answer(s, cwd, "ok")])
+        folder = self.claude / "projects" / re.sub(r"[^A-Za-z0-9]", "-", cwd)
+        (folder / "bad-lines.jsonl").write_text("\n".join([
+            "[1, 2, 3]",
+            "not json at all",
+            json.dumps({"type": "assistant", "message": "not-a-dict", "sessionId": "sid-12345678", "cwd": cwd}),
+        ]) + "\n")
+        (folder / "bad-types.jsonl").write_text(json.dumps(
+            {"type": "assistant", "sessionId": 12345678, "cwd": cwd,
+             "message": {"content": "x", "stop_reason": "end_turn"}}) + "\n")
+        snap = self.reader().snapshot()
+        ids = {s["id"] for s in snap["sessions"]}
+        self.assertIn(f"claude:{good}", ids)
+        self.assertNotIn("claude:bad-types", ids)
+
+    def test_registering_a_third_party_reader_needs_no_multi_reader_changes(self):
+        rows = [self.external("antigravity:one", self.repo, 1)]
+
+        class AntigravityReader:
+            agent, label, limitation = "antigravity", "Antigravity", "尚无阅读状态"
+
+            def sessions(self, now):
+                return rows
+
+            def result(self, session_id):
+                return {"text": "antigravity answer", "truncated": False}
+
+            def resume(self, session_id):
+                return {"command": "antigravity resume one", "runnable": False}
+
+        with mock.patch.dict(agents_module.READER_FACTORIES, {"antigravity": AntigravityReader}), \
+                mock.patch.dict(os.environ, {"SCX_SOURCES": "antigravity"}):
+            reader = MultiReader(codex=None)
+            snap = reader.snapshot()
+            result = reader.result("antigravity:one")
+            resume = reader.resume("antigravity:one")
+        self.assertEqual([r.agent for r in reader.others], ["antigravity"])
+        self.assertEqual([s["id"] for s in snap["sessions"]], ["antigravity:one"])
+        self.assertEqual(snap["sessions"][0]["projectId"], snap["projects"][0]["id"])
+        self.assertEqual(result["text"], "antigravity answer")
+        self.assertEqual(resume["command"], "antigravity resume one")
 
     def test_claude_sessions_report_turn_state_and_group_by_repository(self):
         cwd = str(self.repo / "pkg")

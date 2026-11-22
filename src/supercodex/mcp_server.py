@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Minimal MCP JSON-RPC stdio server; stdout is reserved for protocol messages."""
 import json
+import sqlite3
 import sys
 import threading
 
@@ -46,6 +47,13 @@ def call(service, name, args):
         raise ValueError("Unknown tool")
     if not isinstance(args, dict) or set(args) - set(definition["inputSchema"]["properties"]):
         raise ValueError("Invalid tool arguments")
+    for key, spec in definition["inputSchema"]["properties"].items():
+        if key not in args or args[key] is None:
+            continue
+        expected = spec.get("type")
+        allowed = expected if isinstance(expected, list) else [expected]
+        if "string" in allowed and not isinstance(args[key], str):
+            raise ValueError(f"Invalid tool arguments: {key}")
     if name == "open_dashboard":
         return launch()
     if name == 'dashboard_action':
@@ -95,7 +103,9 @@ class EntrypointState:
         with self.lock:
             try:
                 unread = has_unread(self.service.snapshot())
-            except Unavailable:
+            except (Unavailable, sqlite3.Error, OSError):
+                # A broken store must not kill the watcher or keep a stale
+                # badge lit: report no badge and keep polling.
                 unread = False
             changed = self.previous is not None and self.previous != unread
             self.previous = unread
@@ -123,6 +133,12 @@ def main():
         message = None
         try:
             message = json.loads(line)
+        except ValueError:
+            send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+            continue
+        try:
+            if not isinstance(message, dict):
+                raise ValueError("Invalid request")
             ident, method = message.get("id"), message.get("method")
             if "id" not in message:
                 if method == "notifications/initialized" and watcher is None:
@@ -131,6 +147,8 @@ def main():
                     watcher.start()
                 continue
             params = message.get("params") or {}
+            if not isinstance(params, dict):
+                raise ValueError("Invalid params")
             if method == "initialize":
                 unread, _ = icon_state.read()
                 supported = {"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"}

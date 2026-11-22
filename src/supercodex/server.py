@@ -123,7 +123,12 @@ class Service:
 
 def make_handler(service, token):
     class Handler(BaseHTTPRequestHandler):
-        server_version = "ProjectPulse/0.1"
+        server_version = f"SuperCodex/{__version__}"
+        timeout = 10
+
+        def setup(self):
+            super().setup()
+            self.request.settimeout(self.timeout)
 
         def log_message(self, fmt, *args):
             # Request paths can contain private thread IDs. No access log.
