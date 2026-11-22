@@ -1,8 +1,12 @@
-"""Read-only adapters for agents besides Codex: Claude Code transcripts and magpie.
+"""Read-only adapters for agents besides Codex, currently Claude Code transcripts.
 
-Neither format is a public API. Read only what the dashboard shows (folder,
-title, last turn state, final answer), never tool output or reasoning, never
-write, and fail per source: one unreadable agent must not hide the others.
+The transcript format is not a public API. Read only what the dashboard shows
+(folder, title, last turn state, final answer), never tool output or reasoning,
+never write, and fail per source: one unreadable agent must not hide the others.
+
+New direct readers implement the same contract (agent, label, limitation,
+sessions(now), result(id), resume(id), and their own session-ID prefix) and are
+registered in READER_FACTORIES; the merge layer needs no changes.
 """
 from __future__ import annotations
 
@@ -11,8 +15,6 @@ import json
 import os
 import re
 import shlex
-import shutil
-import subprocess
 import tempfile
 import threading
 import time
@@ -33,11 +35,6 @@ DONE_STOPS = {"end_turn", "stop_sequence", "max_tokens"}
 INTERRUPTED = "[Request interrupted by user"
 SESSION_ID = re.compile(r"^[0-9A-Za-z][0-9A-Za-z_-]{7,63}$")
 FRACTION = re.compile(r"\.(\d+)")
-AGENT_LABELS = {
-    "codex": "Codex", "claude": "Claude Code", "claude-desktop": "Claude Desktop", "antigravity": "Antigravity",
-    "opencode": "OpenCode", "pi": "Pi", "cursor": "Cursor", "droid": "Droid", "gemini": "Gemini CLI",
-    "hermes": "Hermes Agent", "zcode": "ZCode", "dsh": "DeepSeek Harness", "goose": "Goose", "copilot": "Copilot",
-}
 
 
 class Absent(Unavailable):
@@ -45,10 +42,11 @@ class Absent(Unavailable):
 
 
 def enabled_sources():
-    raw = os.environ.get("SCX_SOURCES")
+    """Codex by default; opt in to direct readers with SCX_SOURCES=codex,claude."""
+    raw = (os.environ.get("SCX_SOURCES") or "").strip()
     known = ("codex", *READER_FACTORIES)
-    names = [s.strip() for s in raw.split(",")] if raw is not None else list(known)
-    return [s for s in names if s in known]
+    names = [s.strip() for s in raw.split(",")] if raw else ["codex"]
+    return tuple(s for s in names if s in known)
 
 
 def window_seconds():
@@ -69,22 +67,15 @@ def epoch(value):
         return None
 
 
-def magpie_home():
-    return Path(os.environ.get("SCX_MAGPIE_HOME") or Path.home() / ".config" / "magpie")
-
-
 # ---------- Claude Code ----------
 
 def claude_dirs():
-    """Claude Code config folders: CLAUDE_CONFIG_DIR, ~/.claude, and magpie's per-account folders."""
+    """Claude Code config folders: CLAUDE_CONFIG_DIR and ~/.claude."""
     raw = os.environ.get("SCX_CLAUDE_DIRS")
     if raw is not None:
         candidates = [p for p in raw.split(os.pathsep) if p]
     else:
         candidates = [os.environ.get("CLAUDE_CONFIG_DIR") or "", str(Path.home() / ".claude")]
-        accounts = magpie_home() / "claude-accounts"
-        if accounts.is_dir():
-            candidates += sorted(str(p) for p in accounts.iterdir() if p.is_dir())
     seen, out = set(), []
     for value in candidates:
         if not value:
@@ -350,109 +341,12 @@ class ClaudeReader:
         return {"command": f"cd {shlex.quote(cwd)} && {env}claude --resume {sid}", "runnable": True}
 
 
-# ---------- magpie ----------
-
-def magpie_binary():
-    configured = os.environ.get("SCX_MAGPIE_BIN")
-    if configured is not None:
-        return configured or None
-    found = shutil.which("magpie")
-    fallback = Path.home() / ".local" / "bin" / "magpie"
-    return found or (str(fallback) if fallback.is_file() else None)
-
-
-class MagpieReader:
-    """Sessions magpie lists (`magpie sessions --json`) for agents not read directly here.
-
-    Claude Code and Codex are read from their own files, which carry turn
-    state; magpie adds the other agents it may read (Antigravity, OpenCode,
-    Pi, Cursor…). The list takes seconds to build, so it is refreshed in the
-    background and the dashboard never waits for it.
-    """
-    agent, label = "magpie", "magpie"
-    limitation = "magpie 列出的其他 agent 会话只有标题与时间，状态显示未知；点击会话复制恢复命令。"
-    SKIP = frozenset({"claude", "codex"})
-
-    def __init__(self, binary=None, limit=300, ttl=120, background=True):
-        self.binary = binary
-        self.limit, self.ttl, self.background = limit, ttl, background
-        self.rows, self.error, self.loaded_at = None, None, 0.0
-        self.loading = False
-        self.index = {}
-        self.lock = threading.Lock()
-
-    def sessions(self, now):
-        binary = self.binary if self.binary is not None else magpie_binary()
-        if not binary:
-            raise Absent("没有发现 magpie")
-        with self.lock:
-            stale = time.time() - self.loaded_at > self.ttl
-            start = stale and not self.loading
-            if start:
-                self.loading = True
-        if start and self.background:
-            threading.Thread(target=self.load, args=(binary,), daemon=True).start()
-        elif start:
-            self.load(binary)
-        with self.lock:
-            if self.rows is None and self.error:
-                raise Unavailable("magpie 会话列表暂不可读取：" + self.error)
-            return [row for row in (self.rows or []) if row["updatedAt"] >= now - window_seconds()]
-
-    def load(self, binary):
-        try:
-            proc = subprocess.run([binary, "sessions", "--json", "--limit", str(self.limit)], capture_output=True,
-                                  text=True, timeout=60, stdin=subprocess.DEVNULL, check=False)
-            if proc.returncode:
-                raise Unavailable(f"magpie 退出码 {proc.returncode}")
-            items = json.loads(proc.stdout)
-            if not isinstance(items, list):
-                raise Unavailable("magpie 返回的不是会话列表")
-            rows, index = self.rows_of(items)
-            with self.lock:
-                self.rows, self.index, self.error = rows, index, None
-        except (OSError, ValueError, TypeError, subprocess.TimeoutExpired, Unavailable) as exc:
-            with self.lock:
-                self.error = str(exc) or type(exc).__name__
-        finally:
-            with self.lock:
-                self.loaded_at, self.loading = time.time(), False
-
-    def rows_of(self, items):
-        rows, index = [], {}
-        for item in items:
-            if not isinstance(item, dict) or item.get("agent") in self.SKIP:
-                continue
-            agent, ident, cwd = str(item.get("agent") or ""), str(item.get("id") or ""), item.get("cwd")
-            updated = epoch(item.get("last")) or epoch(item.get("start"))
-            if not agent or not ident or not isinstance(cwd, str) or not cwd or updated is None:
-                continue
-            key = f"magpie:{agent}:{ident}"
-            index[key] = item.get("resume") if isinstance(item.get("resume"), str) else ""
-            rows.append({
-                "id": key, "agent": agent, "agentLabel": AGENT_LABELS.get(agent, agent), "cwd": cwd,
-                "title": display_title(item.get("title")), "status": "unknown", "nativeStatus": None,
-                "turnId": None, "updatedAt": int(updated), "startedAt": epoch(item.get("start")), "completedAt": None,
-            })
-        return rows, index
-
-    def result(self, session_id):
-        # magpie lists sessions but does not expose their final answer.
-        return {"text": "magpie 不提供这个会话的答复内容，可以打开原对话查看。", "truncated": False}
-
-    def resume(self, session_id):
-        with self.lock:
-            command = self.index.get(session_id)
-        # magpie builds this from session data; show it for copying, never run it.
-        return {"command": command, "runnable": False} if command else None
-
-
 # ---------- all sources ----------
 
 # Register a reader factory here to add an agent. Every reader exposes the same
 # contract: agent, label, limitation, sessions(now), result(id), resume(id), and
 # owns the session-ID prefix it emits.
-READER_FACTORIES = {"claude": ClaudeReader, "magpie": MagpieReader}
+READER_FACTORIES = {"claude": ClaudeReader}
 
 
 def temp_roots():
@@ -519,7 +413,7 @@ def external_session(row, project_id, agent, label):
 
 
 class MultiReader:
-    """Codex plus the other agents on this computer, merged into one project list."""
+    """Codex plus any enabled direct readers, merged into one project list."""
 
     def __init__(self, codex=None, others=None):
         names = enabled_sources()
@@ -556,7 +450,7 @@ class MultiReader:
                 sessions.append(external_session(row, project_id, reader.agent, reader.label))
         if not any(s["ok"] for s in states):
             errors = [s["error"] for s in states if not s["ok"]]
-            raise Unavailable("；".join(errors) or "本机没有发现 Codex、Claude Code 或 magpie 的会话")
+            raise Unavailable("；".join(errors) or "本机没有发现 Codex 或 Claude Code 的会话")
         sessions.sort(key=lambda s: s["updatedAt"] or 0, reverse=True)
         return {"projects": projects, "sessions": sessions, "source": self.source(base["source"], states, now)}
 

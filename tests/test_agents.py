@@ -17,7 +17,7 @@ SOURCE = REPO / "src"
 sys.path.insert(0, str(SOURCE))
 from supercodex import __version__
 from supercodex import agents as agents_module
-from supercodex.agents import ClaudeReader, MagpieReader, MultiReader, epoch, terminal_command
+from supercodex.agents import ClaudeReader, MultiReader, epoch, terminal_command
 from supercodex.data import CodexReader, Store, Unavailable
 from supercodex.server import Service
 
@@ -49,8 +49,8 @@ class AgentsTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         # Never read the developer's real agents from tests.
-        self.env = mock.patch.dict(os.environ, {"SCX_CLAUDE_DIRS": "", "SCX_MAGPIE_BIN": "", "SCX_DISABLE_OPEN": "1",
-                                                    "SCX_SOURCES": "codex,claude,magpie",
+        self.env = mock.patch.dict(os.environ, {"SCX_CLAUDE_DIRS": "", "SCX_DISABLE_OPEN": "1",
+                                                    "SCX_SOURCES": "codex,claude",
                                                     # Fixtures live in the temp folder, which is skipped by default.
                                                     "SCX_SKIP_TEMP": "0"})
         self.env.start()
@@ -267,34 +267,21 @@ class AgentsTest(unittest.TestCase):
         script = terminal_command('echo "a\\b"')
         self.assertEqual(script[script.index("-e", 4) + 1], 'do script "echo \\"a\\\\b\\""')
 
-    def test_magpie_adds_other_agents_and_its_commands_are_only_copied(self):
-        items = [
-            {"agent": "claude", "id": "c1", "cwd": str(self.repo), "title": "dup", "last": "2026-11-17T10:00:00.07Z"},
-            {"agent": "codex", "id": "x1", "cwd": str(self.repo), "title": "dup", "last": ISO},
-            {"agent": "antigravity", "id": "a1", "cwd": str(self.repo / "pkg"), "title": "Antigravity chat",
-             "start": "2026-11-17T09:00:00.669519958-08:00", "last": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-             "resume": "cd '/x' && touch /tmp/should-not-run"},
-        ]
-        fake = self.root / "bin" / "magpie"
-        fake.parent.mkdir()
-        fake.write_text(f"#!{sys.executable}\nimport json, sys\nassert sys.argv[1:3] == ['sessions', '--json']\nprint(json.dumps({json.dumps(items)}))\n")
-        fake.chmod(0o755)
-        magpie = MagpieReader(binary=str(fake), background=False)
-        service = Service(self.reader(others=[magpie]), Store(self.root / "personal"))
-        snap = service.snapshot(force=True)
-        self.assertEqual([(s["id"], s["agentLabel"], s["status"]) for s in snap["sessions"]], [("magpie:antigravity:a1", "Antigravity", "unknown")])
-        self.assertEqual(snap["projects"][0]["roots"], [str(self.repo)])
-        os.environ.pop("SCX_DISABLE_OPEN")
-        opened = service.action("open", {"id": "magpie:antigravity:a1"})
-        self.assertEqual(opened, {"ok": True, "dispatched": False, "command": items[2]["resume"]})
+    def test_default_sources_are_codex_only(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("SCX_SOURCES", None)
+            self.assertEqual(agents_module.enabled_sources(), ("codex",))
+            self.assertEqual(MultiReader(codex=object()).others, [])
+        with mock.patch.dict(os.environ, {"SCX_SOURCES": ""}):
+            self.assertEqual(agents_module.enabled_sources(), ("codex",))
 
-    def test_magpie_failure_is_reported_without_hiding_claude(self):
-        cwd = str(self.repo)
-        self.transcript(cwd, lambda s: [prompt(s, cwd, "hi"), answer(s, cwd, "ok")])
-        broken = MagpieReader(binary=str(self.root / "missing-magpie"), background=False)
-        snap = self.reader(others=[ClaudeReader([self.claude]), broken]).snapshot()
-        self.assertEqual(len(snap["sessions"]), 1)
-        self.assertEqual([(s["id"], s["ok"]) for s in snap["source"]["sources"]], [("claude", True), ("magpie", False)])
+    def test_opt_in_sources_enable_claude_cleanly(self):
+        with mock.patch.dict(os.environ, {"SCX_SOURCES": "codex,claude"}):
+            self.assertEqual(agents_module.enabled_sources(), ("codex", "claude"))
+            reader = MultiReader(codex=object())
+        self.assertEqual([type(r) for r in reader.others], [ClaudeReader])
+        with mock.patch.dict(os.environ, {"SCX_SOURCES": "claude"}):
+            self.assertEqual(agents_module.enabled_sources(), ("claude",))
 
     def test_scratch_runs_in_temp_folders_are_not_projects(self):
         cwd = str(self.repo)
@@ -316,7 +303,7 @@ class AgentsTest(unittest.TestCase):
         self.assertAlmostEqual(epoch("2026-11-13T05:52:49.669519958-08:00"), epoch("2026-11-13T13:52:49.669519Z"))
         self.assertIsNone(epoch("not a date"))
 
-    def test_stdio_launcher_runs_from_any_folder_for_claude_code_and_magpie(self):
+    def test_stdio_launcher_runs_from_any_folder_for_claude_code(self):
         installed = self.root / "installed plugin"
         shutil.copytree(SOURCE, installed / "src", ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copytree(REPO / "assets", installed / "assets")
@@ -324,7 +311,8 @@ class AgentsTest(unittest.TestCase):
         sid = self.transcript(cwd, lambda s: [prompt(s, cwd, "from launcher"), answer(s, cwd, "ok")])
         manifest = json.loads((REPO / ".claude-plugin/plugin.json").read_text())["mcpServers"]["supercodex"]
         args = [a.replace("${CLAUDE_PLUGIN_ROOT}", str(installed)) for a in manifest["args"]]
-        env = {**os.environ, "CODEX_HOME": str(self.codex_home), "SCX_DATA_DIR": str(self.root / "personal"), "SCX_CLAUDE_DIRS": str(self.claude)}
+        env = {**os.environ, "CODEX_HOME": str(self.codex_home), "SCX_DATA_DIR": str(self.root / "personal"),
+               "SCX_CLAUDE_DIRS": str(self.claude), "SCX_SOURCES": "codex,claude"}
         env.pop("PYTHONPATH", None)
         messages = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
                     {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_sessions", "arguments": {}}}]

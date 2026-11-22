@@ -30,7 +30,7 @@ from supercodex.ui_resource import URI, MIME, resource
 class PulseTest(unittest.TestCase):
     def setUp(self):
         # The Codex adapter is tested alone; never read the developer's other agents.
-        self.isolation = __import__('unittest.mock').mock.patch.dict(os.environ, {'SCX_CLAUDE_DIRS': '', 'SCX_MAGPIE_BIN': '', 'SCX_SOURCES': 'codex'})
+        self.isolation = __import__('unittest.mock').mock.patch.dict(os.environ, {'SCX_CLAUDE_DIRS': '', 'SCX_SOURCES': 'codex'})
         self.isolation.start()
         self.addCleanup(self.isolation.stop)
         self.tmp = tempfile.TemporaryDirectory()
@@ -532,7 +532,7 @@ class PulseTest(unittest.TestCase):
 
     def test_mcp_parse_errors_are_32700_and_non_string_filters_are_tool_errors(self):
         env = {**os.environ, 'CODEX_HOME': str(self.home), 'SCX_DATA_DIR': str(self.root / 'personal'),
-               'SCX_CLAUDE_DIRS': '', 'SCX_MAGPIE_BIN': '', 'PYTHONPATH': str(SOURCE)}
+               'SCX_CLAUDE_DIRS': '', 'SCX_SOURCES': 'codex', 'PYTHONPATH': str(SOURCE)}
         messages = [
             'not json',
             {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2025-06-18'}},

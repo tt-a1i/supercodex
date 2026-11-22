@@ -1,7 +1,7 @@
 """Start the MCP server by file path, independent of the working directory.
 
-Claude Code plugins, magpie's library and most MCP hosts launch a server as
-`command + args` without a `cwd` field. Run:
+Claude Code plugins and most MCP hosts launch a server as `command + args`
+without a `cwd` field. Run:
 
     python3 <plugin root>/src/supercodex/stdio_server.py
 """

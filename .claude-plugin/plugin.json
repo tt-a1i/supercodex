@@ -1,7 +1,7 @@
 {
   "name": "supercodex",
   "version": "0.2.2",
-  "description": "Project dashboard for Codex, Claude Code and magpie sessions: activity, unread results and linked todos.",
+  "description": "Project dashboard for Codex and Claude Code sessions: activity, unread results and linked todos.",
   "author": {
     "name": "tt-a1i",
     "url": "https://github.com/tt-a1i"
@@ -9,7 +9,7 @@
   "homepage": "https://github.com/tt-a1i/supercodex",
   "repository": "https://github.com/tt-a1i/supercodex",
   "license": "MIT",
-  "keywords": ["codex", "claude-code", "magpie", "projects", "dashboard", "todos"],
+  "keywords": ["codex", "claude-code", "projects", "dashboard", "todos"],
   "mcpServers": {
     "supercodex": {
       "command": "python3",
