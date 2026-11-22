@@ -2,18 +2,18 @@
 
 ## 品牌资产
 
-基础标志是透明背景、单色的叠卡 P，不包含装饰蓝点。
+基础标志是透明背景、单色的顶收叠卡（Attention Stack：三层居中向上收拢的圆角卡片，前景焦点卡含水平短条，不绑定具体 Agent 字母），不包含装饰蓝点。
 
 | 文件 | 用途 |
 | --- | --- |
-| `assets/logo.png` | 品牌主图，AI 生成后移除装饰点 |
+| `assets/logo.png` | 品牌主图，由 `icon-solid.svg` 导出的 1024×1024 透明底 PNG |
 | `assets/icon-outline.svg` / `icon-outline-dark.svg` | 浅色 / 深色线性矢量，60×60 viewBox |
 | `assets/icon-solid.svg` / `icon-solid-dark.svg` | 页面内选中态实心矢量 |
 | `assets/icon-unread.svg` | 浏览器未读 favicon |
 | `assets/entrypoint-outline.png` / `entrypoint-outline-dark.png` | MCP 基础入口图标，无圆点 |
 | `assets/entrypoint-unread.png` / `entrypoint-unread-dark.png` | MCP 候选未读图标，含蓝色状态点 |
 
-PNG 由对应线性 SVG 使用 `@resvg/resvg-js@2.6.2` 导出为 120×120。未读版追加圆点 `cx=51, cy=9, r=7, fill=#0086d8, stroke-width=3`；浅色 halo 为白色，深色为 `#212121`。渲染器只用于资产制作，不是插件运行依赖。
+入口 PNG 由对应线性 SVG 导出为 120×120（可用 `rsvg-convert` 或 `@resvg/resvg-js`）。未读版追加圆点 `cx=51, cy=9, r=7, fill=#0086d8, stroke-width=3`；浅色 halo 为白色，深色为 `#212121`。渲染器只用于资产制作，不是插件运行依赖。
 
 ## 公开接口调研（2026-11-17）
 
