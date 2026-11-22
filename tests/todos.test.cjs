@@ -4,8 +4,10 @@ const vm = require('node:vm');
 const fs = require('node:fs');
 const path = require('node:path');
 
+const appSource = () => fs.readFileSync(path.join(__dirname, '../src/supercodex/web/app.js'), 'utf8');
+
 test('a pending todo with only a project exposes Start in the project detail row', () => {
-  const source = fs.readFileSync(path.join(__dirname, '../src/supercodex/web/app.js'), 'utf8');
+  const source = appSource();
   const snapshot = {
     source: { canStartTodoInCodex: true },
     projects: [{ id: 'p1', name: 'Example', roots: ['/work/app'] }],
@@ -25,4 +27,120 @@ test('a pending todo with only a project exposes Start in the project detail row
   const html = vm.runInContext('state.data = snapshot; detailRow(["t", snapshot.todos[0]]);', context);
 
   assert.match(html, /data-action="start-todo" data-id="t1"/);
+});
+
+function loadApp(hash) {
+  const app = { innerHTML: '', querySelectorAll: () => [] };
+  const overlay = { innerHTML: '', children: [], querySelector: () => null, querySelectorAll: () => [] };
+  const document = {
+    querySelector: (selector) =>
+      selector === '#app' ? app : selector === '#overlay' ? overlay : null,
+    querySelectorAll: () => [],
+    getElementById: () => null,
+    addEventListener() {},
+    activeElement: null,
+    body: { style: {} },
+  };
+  const history = { calls: [], replaceState(...args) { this.calls.push(args); } };
+  const context = vm.createContext({
+    document,
+    window: { addEventListener() {}, PulseHost: { request: () => new Promise(() => {}) }, scrollTo() {} },
+    location: { hash },
+    history,
+    PulseBrand: { update() {} },
+    PulseControls: { destroy() {}, mount() {}, focusable: () => [], setError() {}, validate: () => true, replaceOptions() {} },
+    URLSearchParams,
+    AbortController,
+    setInterval() {},
+    setTimeout,
+    clearTimeout,
+  });
+  vm.runInContext(appSource(), context);
+  return { context, app, overlay, history };
+}
+
+const unknownReadSnapshot = {
+  source: {
+    readStateAvailable: false,
+    canStartTodoInCodex: false,
+    updatedAt: 0,
+    scope: '',
+    sources: [],
+    limitations: [],
+  },
+  unreadBadge: { known: false, count: null },
+  projects: [
+    {
+      id: 'p1',
+      name: 'Example',
+      roots: ['/work/app'],
+      pinned: false,
+      unread: 0,
+      unreadKnown: false,
+      running: 0,
+      todoCount: 0,
+      sessionCount: 0,
+      updatedAt: 0,
+    },
+  ],
+  sessions: [],
+  todos: [],
+};
+
+test('unknown read state avoids a false all-clear and shows the unknown review badge and project signal', () => {
+  const { context } = loadApp('#overview');
+  const html = vm.runInContext(
+    '(() => { state.data = snapshot; state.project = null; state.filter = "all"; return inbox(); })()',
+    Object.assign(context, { snapshot: unknownReadSnapshot }),
+  );
+  assert.doesNotMatch(html, /没有要你处理的事/);
+  assert.match(html, /未读状态暂不可用/);
+  assert.match(html, /<span class="tab-count[^"]*">—<\/span>/);
+  assert.doesNotMatch(html, /data-filter="review"[^>]*is-zero/);
+  assert.match(html, /data-state="unknown"/);
+  assert.match(html, /未读未知/);
+
+  const unreadCard = vm.runInContext(
+    'projectCard({ ...snapshot.projects[0], unread: 2, unreadKnown: true }, [], 0)',
+    context,
+  );
+  assert.match(unreadCard, /2 新结果/);
+  assert.doesNotMatch(unreadCard, /2 待查看/);
+});
+
+test('a removed project route falls back to overview and drops the stale project argument', () => {
+  const { context, app, history } = loadApp('#overview?project=gone&filter=running');
+  const emptySnapshot = {
+    source: {
+      readStateAvailable: true,
+      canStartTodoInCodex: false,
+      updatedAt: 0,
+      scope: '',
+      sources: [],
+      limitations: [],
+    },
+    unreadBadge: { known: true, count: 0 },
+    projects: [],
+    sessions: [],
+    todos: [],
+  };
+  Object.assign(context, {
+    emptySnapshot,
+    presentSnapshot: {
+      ...emptySnapshot,
+      projects: [{ id: 'p1', name: 'Example', roots: ['/work/app'], pinned: false, unread: 0, unreadKnown: true, running: 0, todoCount: 0, sessionCount: 0, updatedAt: 0 }],
+    },
+  });
+  const project = vm.runInContext(
+    '(() => { state.data = emptySnapshot; state.filter = "running"; render(); return state.project; })()',
+    context,
+  );
+  assert.equal(project, null);
+  assert.deepEqual(history.calls[0], [null, '', '#overview?filter=running']);
+  let header = app.innerHTML.match(/<button class="primary" data-action="new-todo"[^>]*>/)[0];
+  assert.doesNotMatch(header, /data-project/);
+
+  vm.runInContext('state.data = presentSnapshot; state.project = "p1"; render();', context);
+  header = app.innerHTML.match(/<button class="primary" data-action="new-todo"[^>]*>/)[0];
+  assert.match(header, /data-project="p1"/);
 });

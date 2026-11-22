@@ -31,9 +31,9 @@ jobs:
         run: python3 -m unittest discover -s tests -v
       - name: Frontend syntax
         run: |
-          node --check src/project_pulse/web/app.js
-          node --check src/project_pulse/web/components.js
-          node --check src/project_pulse/web/brand.js
-          node --check src/project_pulse/web/mcp-bridge.js
+          node --check src/supercodex/web/app.js
+          node --check src/supercodex/web/components.js
+          node --check src/supercodex/web/brand.js
+          node --check src/supercodex/web/mcp-bridge.js
       - name: Frontend state and bridge tests
         run: node --test tests/*.test.cjs

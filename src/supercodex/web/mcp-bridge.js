@@ -18,14 +18,25 @@
     if (msg.error) request.reject(new Error(msg.error.message || '插件操作失败'));
     else request.resolve(msg.result);
   });
-  const ready = rpc('ui/initialize', {
-    appInfo: { name: 'SuperCodex', version: '0.2.2' },
-    appCapabilities: {}, protocolVersion: '2026-01-26'
-  }).then(() => notify('ui/notifications/initialized', {}));
+  let ready = null;
+  function ensureReady() {
+    if (ready) return ready;
+    ready = rpc('ui/initialize', {
+      appInfo: { name: 'SuperCodex', version: '0.2.2' },
+      appCapabilities: {}, protocolVersion: '2026-01-26'
+    })
+      .then(() => notify('ui/notifications/initialized', {}))
+      .catch(error => {
+        // Allow the next tool call (for example "重试连接") to initialize again.
+        ready = null;
+        throw error;
+      });
+    return ready;
+  }
   // A host may initialize before the main UI asks for data.
-  ready.catch(() => {});
+  ensureReady().catch(() => {});
   async function tool(name, args = {}) {
-    await ready;
+    await ensureReady();
     const reply = await rpc('tools/call', { name, arguments: args });
     if (reply.isError) throw new Error(reply.content?.find(c => c.type === 'text')?.text || '插件操作失败');
     if (reply.structuredContent) return reply.structuredContent;

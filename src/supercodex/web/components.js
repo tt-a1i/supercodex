@@ -358,6 +358,15 @@
         },
       });
       listen(input, "click", () => calendar.open());
+      // Close once Tab or a click moves focus outside the field and its popup.
+      const closeOnLeave = (event) => {
+        const next = event.relatedTarget;
+        if (!next) return;
+        if (next === input || calendar.calendarContainer.contains(next)) return;
+        if (calendar.isOpen) calendar.close();
+      };
+      listen(input, "focusout", closeOnLeave);
+      listen(calendar.calendarContainer, "focusout", closeOnLeave);
       listen(
         input,
         "keydown",

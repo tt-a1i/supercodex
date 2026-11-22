@@ -252,6 +252,10 @@ time,
   background: var(--todo-tint);
   color: var(--todo-ink);
 }
+.signal.unknown {
+  background: var(--surface-active);
+  color: var(--muted);
+}
 
 /* Toolbar */
 .controls {
@@ -479,6 +483,9 @@ time,
 .project-card[data-state="todo"] {
   background: var(--todo-wash);
   border-color: var(--todo-line);
+}
+.project-card[data-state="unknown"] {
+  border-color: var(--line-strong);
 }
 .project-card[data-state]:not([data-state="quiet"]):hover {
   filter: saturate(1.15);
