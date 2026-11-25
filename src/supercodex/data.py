@@ -223,12 +223,30 @@ class CodexReader:
             roots = [os.path.normpath(root) for root in project.get("rootPaths", []) if isinstance(root, str)]
             name = project.get("name") if isinstance(project.get("name"), str) else key
             projects.append({"id": key, "name": name, "roots": roots})
-        if not projects:
-            try:
-                projects = [{"id": r["id"], "name": r["name"], "roots": [v[0] for v in db.execute("SELECT path FROM project_roots WHERE project_id=? ORDER BY position", (r["id"],))]} for r in db.execute("SELECT id,name FROM projects ORDER BY position")]
-            except sqlite3.Error as exc:
+        legacy_ids = {project["id"] for project in projects}
+        migration = {native: legacy for native, legacy in migration.items() if legacy in legacy_ids}
+        # Projects created after desktop migration may appear only in SQLite.
+        # Retain the legacy IDs for migrated projects so saved todos and pins stay linked.
+        try:
+            rows = db.execute("""
+                SELECT p.id, p.name, r.path FROM projects p
+                LEFT JOIN project_roots r ON r.project_id = p.id
+                ORDER BY p.position, r.position
+            """).fetchall()
+        except sqlite3.Error as exc:
+            if not projects:
                 raise Unavailable("当前 Codex 版本没有可识别的项目目录") from exc
-        return projects, migration
+            return projects, migration
+
+        native_projects = {}
+        for row in rows:
+            project_id = row["id"]
+            if project_id in legacy_ids or project_id in migration:
+                continue
+            project = native_projects.setdefault(project_id, {"id": project_id, "name": row["name"], "roots": []})
+            if isinstance(row["path"], str):
+                project["roots"].append(os.path.normpath(row["path"]))
+        return [*projects, *native_projects.values()], migration
 
     def result(self, thread_id):
         # Return only final user-visible output, never tool output or reasoning.

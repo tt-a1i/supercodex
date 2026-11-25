@@ -22,7 +22,7 @@
   function ensureReady() {
     if (ready) return ready;
     ready = rpc('ui/initialize', {
-      appInfo: { name: 'SuperCodex', version: '0.2.2' },
+      appInfo: { name: 'SuperCodex', version: '0.2.3' },
       appCapabilities: {}, protocolVersion: '2026-01-26'
     })
       .then(() => notify('ui/notifications/initialized', {}))

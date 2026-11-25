@@ -1,5 +1,6 @@
 import copy
 import base64
+from contextlib import closing
 from unittest.mock import Mock, patch
 import hashlib
 import json
@@ -69,6 +70,43 @@ class PulseTest(unittest.TestCase):
         self.assertEqual({s['id']:s['projectId'] for s in snapshot['sessions']}, {'s1':'p1','s2':'p2','assigned':'p1'})
         self.assertEqual(before,{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in paths})
         self.assertEqual(self.reader.result('s1')['text'],'Final answer')
+
+    def test_includes_projects_added_after_desktop_migration(self):
+        state_path = self.home / '.codex-global-state.json'
+        state = json.loads(state_path.read_text())
+        state['app-server-project-id-by-legacy-project-id-by-host'] = {
+            f'local:{self.home}': {'p1': 'native-parent'},
+        }
+        state_path.write_text(json.dumps(state))
+        with closing(sqlite3.connect(self.home / 'state_5.sqlite')) as db, db:
+            db.executescript('CREATE TABLE projects(id TEXT, name TEXT, position INTEGER);'
+                             'CREATE TABLE project_roots(project_id TEXT, path TEXT, position INTEGER);')
+            db.executemany('INSERT INTO projects VALUES(?,?,?)', [
+                ('native-parent', 'Parent', 0), ('native-new', 'New project', 1),
+            ])
+            db.executemany('INSERT INTO project_roots VALUES(?,?,?)', [
+                ('native-parent', '/work/app', 0), ('native-new', '/work/new', 0),
+            ])
+            db.execute('UPDATE threads SET project_id=?, cwd=? WHERE id=?',
+                       ('native-parent', '/work/app/child', 's1'))
+            db.execute('INSERT INTO threads VALUES(?,?,?,?,?,?,?,?)',
+                       ('new', '/work/new', 'Running now', self.now, 0, None, None, 'vscode'))
+        with closing(sqlite3.connect(self.home / 'thread_history_1.sqlite')) as db, db:
+            db.execute('INSERT INTO thread_turns VALUES(?,?,?,?,?,?)',
+                       ('new', 't-new', 'inProgress', self.now, None, 1))
+        todo = self.service.action('todo', {'title': 'Existing todo', 'projectId': 'p1', 'sessionId': 's1'})
+        self.store.pin('p1', True)
+
+        snapshot = self.service.snapshot(force=True)
+        by_project = {p['id']: p for p in snapshot['projects']}
+        by_session = {s['id']: s for s in snapshot['sessions']}
+        self.assertEqual(set(by_project), {'p1', 'p2', 'native-new'})
+        self.assertEqual(by_session['new']['projectId'], 'native-new')
+        self.assertEqual(by_session['new']['status'], 'running')
+        self.assertEqual(by_project['native-new']['running'], 1)
+        self.assertEqual(by_session['s1']['projectId'], 'p1')
+        self.assertTrue(by_project['p1']['pinned'])
+        self.assertEqual(snapshot['todos'], [todo])
 
     def test_reads_wal_database_after_app_removed_its_sidecar_files(self):
         path = self.home / 'thread_history_1.sqlite'

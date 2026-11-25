@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.3 — Unreleased
+
+- Show projects and their sessions when Codex stores the projects only in its newer project tables. Preserve existing project IDs for saved todos and pins.
+
 ## 0.2.2 — Unreleased
 
 - Show Start for pending project-only todos on macOS. The action opens a new Codex chat in the project with a prefilled todo-specific instruction.
