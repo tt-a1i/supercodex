@@ -33,6 +33,7 @@ class PulseTest(unittest.TestCase):
         # The Codex adapter is tested alone; never read the developer's other agents.
         self.isolation = __import__('unittest.mock').mock.patch.dict(os.environ, {
             'SCX_CLAUDE_DIRS': '', 'SCX_QODER_DB': '', 'SCX_QODER_DIRS': '', 'SCX_SOURCES': 'codex',
+            'SCX_KIMI_DIRS': '', 'SCX_DEVIN_DB': '',
         })
         self.isolation.start()
         self.addCleanup(self.isolation.stop)

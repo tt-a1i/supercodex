@@ -16,6 +16,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import sqlite3
 import stat
 import tempfile
@@ -717,12 +718,349 @@ class QoderReader:
         return {"command": command, "terminal": True, "runnable": True}
 
 
+# ---------- Kimi Code and Devin CLI ----------
+
+TERMINAL_STATES = {
+    "completed": "completed", "failed": "failed", "error": "failed",
+    "interrupted": "interrupted", "cancelled": "interrupted", "canceled": "interrupted",
+}
+RESULT_CHARS = 16_000
+
+
+def local_id(session_id, prefix):
+    sid = session_id[len(prefix):] if session_id.startswith(prefix) else ""
+    return sid if SESSION_ID.fullmatch(sid) else None
+
+
+def direct_session(agent, sid, cwd, title, status, native, turn, updated, started, ended):
+    return {
+        "id": f"{agent}:{sid}", "cwd": cwd, "title": display_title(title),
+        "status": status, "nativeStatus": native, "turnId": turn,
+        "updatedAt": updated, "startedAt": started,
+        "completedAt": ended if status == "completed" else None,
+    }
+
+
+def resume_command(cli, fallback, flag, sid, cwd):
+    executable = shutil.which(cli)
+    if executable is None:
+        path = Path(fallback).expanduser()
+        executable = str(path) if path.is_file() and os.access(path, os.X_OK) else cli
+    command = f"cd {shlex.quote(cwd)} && {shlex.quote(executable)} {flag} {shlex.quote(sid)}"
+    return {"command": command, "terminal": True, "runnable": executable != cli}
+
+
+def as_object(value):
+    return value if isinstance(value, dict) else {}
+
+
+def kimi_wire(path, size):
+    with path.open("rb") as source:
+        if size <= MAX_TRANSCRIPT_BYTES:
+            return b"", source.read(size)
+        head = source.read(HEAD_BYTES)
+        # Include the preceding byte in the budget so a record at the exact
+        # tail boundary is kept while a partial record is discarded.
+        tail_size = MAX_TRANSCRIPT_BYTES - len(head)
+        source.seek(size - tail_size)
+        tail = source.read(tail_size)
+    return head.rpartition(b"\n")[0], tail.partition(b"\n")[2]
+
+
+def kimi_events(blob):
+    for line in blob.split(b"\n"):
+        event = qoder_json(line)
+        if event and event.get("agentId") in (None, "main"):
+            yield event
+
+
+def kimi_prompt(event):
+    if event.get("type") == "turn.prompt" and as_object(event.get("origin")).get("kind") == "user":
+        return qoder_text(event.get("input"))
+    if event.get("type") == "agent.message.appended":
+        envelope = as_object(event.get("message"))
+        message = as_object(envelope.get("message"))
+        origin = as_object(as_object(envelope.get("meta")).get("origin"))
+        if message.get("role") == "user" and origin.get("kind") == "user":
+            return qoder_text(message.get("content"))
+    return ""
+
+
+class KimiReader:
+    agent, label = "kimi", "Kimi"
+    limitation = "Kimi 会话不接入 Codex 阅读状态。超长记录仅读取文件头尾，缺少明确结束事件时显示状态未知。"
+    PREFIX = "kimi:"
+
+    def __init__(self):
+        roots = os.environ.get("SCX_KIMI_DIRS", "~/.kimi-code/sessions")
+        self.roots = [Path(path) for path in dict.fromkeys(roots.split(os.pathsep)) if path]
+        self.index = {}
+
+    def read(self, directory):
+        state_path = directory / "state.json"
+        wire_path = directory / "agents" / "main" / "wire.jsonl"
+        try:
+            state_stat = state_path.stat()
+            wire_stat = wire_path.stat()
+            if (not stat.S_ISREG(state_stat.st_mode) or not stat.S_ISREG(wire_stat.st_mode)
+                    or state_stat.st_size > MAX_TRANSCRIPT_BYTES):
+                return None
+            with state_path.open("rb") as source:
+                state = qoder_json(source.read(state_stat.st_size))
+            sid, cwd = state.get("id"), state.get("cwd")
+            if (not isinstance(sid, str) or not SESSION_ID.fullmatch(sid) or state.get("archived")
+                    or not qoder_cwd(cwd)):
+                return None
+            head, tail = kimi_wire(wire_path, wire_stat.st_size)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+
+        title = state.get("title")
+        if not isinstance(title, str) or not title.strip():
+            title = next((text for event in kimi_events(head) if (text := kimi_prompt(event))), None)
+
+        turn = started = ended = native = None
+        answer = ""
+        for event in kimi_events(tail):
+            kind = event.get("type")
+            turn_id = event.get("turnId")
+            stamp = qoder_timestamp(event.get("time"))
+            title = title or kimi_prompt(event)
+            if kind in ("turn.prompt", "agent.turn.started"):
+                if turn_id != turn or started is None:
+                    started = stamp
+                turn, ended, native = turn_id, None, None
+            elif kind in ("turn.ended", "agent.turn.ended") and (turn is None or turn_id == turn):
+                reason = event.get("reason") if kind == "turn.ended" else event.get("outcome")
+                if isinstance(reason, str):
+                    turn, ended, native = turn_id, stamp, reason
+            elif kind == "agent.message.appended":
+                envelope = as_object(event.get("message"))
+                message = as_object(envelope.get("message"))
+                if message.get("role") == "assistant":
+                    answer = qoder_text(message.get("content")) or answer
+        status = "completed" if native == "done" else TERMINAL_STATES.get(native, "unknown")
+        created = qoder_timestamp(state.get("createdAt"))
+        updated = qoder_timestamp(state.get("updatedAt")) or wire_stat.st_mtime
+        row = direct_session(self.agent, sid, cwd, title, status, native, turn, max(updated, ended or updated),
+                             started if turn is not None else created, ended)
+        return row, answer, wire_stat.st_size > MAX_TRANSCRIPT_BYTES
+
+    def sessions(self, now):
+        entries, available, error = {}, False, None
+        for directory in self.roots:
+            try:
+                root = directory.expanduser()
+                if not stat.S_ISDIR(root.stat().st_mode):
+                    raise NotADirectoryError
+                rows = []
+                for path in root.glob("wd_*/session_*"):
+                    if (record := self.read(path)) is not None:
+                        rows.append((path, record[0]))
+                available = True
+                for path, row in rows:
+                    previous = entries.get(row["id"])
+                    if previous is None or row["updatedAt"] > previous[1]["updatedAt"]:
+                        entries[row["id"]] = path, row
+            except FileNotFoundError:
+                continue
+            except QODER_SOURCE_ERRORS as exc:
+                error = exc
+        self.index = entries
+        if not available:
+            if error is not None:
+                raise Unavailable("Kimi 会话目录暂不可读取") from error
+            raise Absent("没有发现 Kimi 会话目录")
+        return [row for _, row in entries.values()]
+
+    def result(self, session_id):
+        found = self.index.get(session_id)
+        if not found:
+            raise ValueError("会话不存在或不属于已识别的项目")
+        try:
+            record = self.read(found[0])
+        except QODER_SOURCE_ERRORS as exc:
+            raise Unavailable("Kimi 答复暂不可读取") from exc
+        if record is None or record[0]["id"] != session_id:
+            raise ValueError("会话不存在或已归档")
+        _, answer, bounded = record
+        return {"text": answer[:RESULT_CHARS] or QODER_NO_ANSWER,
+                "truncated": len(answer) > RESULT_CHARS or (not answer and bounded)}
+
+    def resume(self, session_id):
+        sid = local_id(session_id, self.PREFIX)
+        found = self.index.get(session_id)
+        if sid and found:
+            return resume_command("kimi", "~/.kimi-code/bin/kimi", "--session", sid, found[1]["cwd"])
+        return None
+
+
+DEVIN_SESSIONS = """
+    SELECT id, working_directory, title, created_at, last_activity_at, main_chain_id
+    FROM sessions WHERE hidden = 0
+"""
+DEVIN_NODE = """
+    SELECT parent_node_id, created_at,
+           json_extract(message, '$.role') AS role,
+           json_type(message, '$.metadata.is_user_input') = 'true' AS user_input,
+           json_extract(message, '$.metadata.finish_reason') AS reason,
+           json_extract(message, '$.metadata.created_at') AS message_time,
+           COALESCE(json_array_length(message, '$.tool_calls'), 0) AS tool_calls,
+           CASE WHEN json_extract(message, '$.role') IN ('user', 'assistant')
+                     AND json_type(message, '$.content') = 'text'
+                THEN substr(trim(json_extract(message, '$.content'), char(9, 10, 11, 12, 13, 32)), 1, ?) END AS text
+    FROM (
+        SELECT parent_node_id, created_at,
+               CASE WHEN json_valid(chat_message) THEN chat_message END AS message
+        FROM message_nodes WHERE session_id = ? AND node_id = ?
+    )
+"""
+
+
+class DevinReader:
+    agent, label = "devin", "Devin"
+    limitation = "Devin 会话不接入 Codex 阅读状态。状态与答复来自当前会话分支，缺少明确结束证据时显示状态未知。"
+    PREFIX = "devin:"
+
+    def __init__(self):
+        database = os.environ.get("SCX_DEVIN_DB", "~/.local/share/devin/cli/sessions.db")
+        self.database = Path(database) if database else None
+
+    def connect(self):
+        if self.database is None:
+            raise Absent("没有发现 Devin 会话数据库")
+        path = self.database.expanduser().resolve()
+        try:
+            if not stat.S_ISREG(path.stat().st_mode):
+                raise OSError("Expected a regular database file")
+        except FileNotFoundError as exc:
+            raise Absent("没有发现 Devin 会话数据库") from exc
+        wal, shm = (path.with_name(path.name + suffix) for suffix in ("-wal", "-shm"))
+        sidecars = wal.is_file() and shm.is_file()
+        if not sidecars and wal.is_file() and wal.stat().st_size:
+            raise sqlite3.OperationalError("WAL has data but the shared-memory sidecar is missing")
+        options = "?mode=ro" if sidecars else "?mode=ro&immutable=1"
+        conn = sqlite3.connect(path.as_uri() + options, uri=True, timeout=2)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    @staticmethod
+    def valid(row):
+        return isinstance(row["id"], str) and SESSION_ID.fullmatch(row["id"]) and qoder_cwd(row["working_directory"])
+
+    @staticmethod
+    def conversation(conn, row):
+        head = row["main_chain_id"]
+        prompt = answer = ""
+        latest = started = None
+        seen = set()
+        while head is not None:
+            if not isinstance(head, int) or head in seen:
+                return "", "", None, None
+            seen.add(head)
+            nodes = conn.execute(DEVIN_NODE + " LIMIT 2", (RESULT_CHARS + 1, row["id"], head)).fetchall()
+            if len(nodes) != 1:
+                return "", "", None, None
+            node = nodes[0]
+            head = node["parent_node_id"]
+            role, text = node["role"], node["text"] or ""
+            if role == "user" and node["user_input"] == 1:
+                if text:
+                    prompt = text
+                if started is None:
+                    started = qoder_timestamp(node["message_time"]) or qoder_timestamp(node["created_at"])
+                if latest is None:
+                    latest = node
+            elif role == "assistant":
+                answer = answer or text
+                if latest is None:
+                    latest = node
+            elif role is None and latest is None:
+                # A corrupt newer message could belong to a newer turn.
+                latest = node
+        return prompt, answer, latest, started
+
+    def sessions(self, now):
+        try:
+            with closing(self.connect()) as conn:
+                conn.execute("BEGIN")
+                conn.execute(DEVIN_NODE + " LIMIT 0", (0, None, None))
+                rows = []
+                for row in conn.execute(DEVIN_SESSIONS):
+                    if not self.valid(row):
+                        continue
+                    prompt, _, latest, started = self.conversation(conn, row)
+                    native, ended, status = None, None, "unknown"
+                    if latest and latest["role"] == "assistant":
+                        reason = latest["reason"]
+                        if isinstance(reason, str):
+                            native = reason
+                            if reason in ("stop", "end_turn", "stop_sequence", "completed") and not latest["tool_calls"]:
+                                status = "completed"
+                            elif reason in TERMINAL_STATES and reason != "completed":
+                                status = TERMINAL_STATES.get(reason, "unknown")
+                        ended = qoder_timestamp(latest["message_time"]) or qoder_timestamp(latest["created_at"])
+                    title = row["title"]
+                    created = qoder_timestamp(row["created_at"])
+                    updated = qoder_timestamp(row["last_activity_at"]) or created
+                    rows.append(direct_session(
+                        self.agent, row["id"], row["working_directory"],
+                        title if isinstance(title, str) and title.strip() else prompt, status, native,
+                        row["main_chain_id"] if isinstance(row["main_chain_id"], int) else None,
+                        updated, started or created, ended,
+                    ))
+                return rows
+        except Absent:
+            raise
+        except QODER_SOURCE_ERRORS as exc:
+            raise Unavailable("Devin 会话数据库暂不可读取") from exc
+
+    def lookup(self, conn, sid):
+        row = conn.execute(DEVIN_SESSIONS + " AND id = ?", (sid,)).fetchone()
+        return row if row is not None and self.valid(row) else None
+
+    def result(self, session_id):
+        sid = local_id(session_id, self.PREFIX)
+        try:
+            if sid:
+                with closing(self.connect()) as conn:
+                    conn.execute("BEGIN")
+                    row = self.lookup(conn, sid)
+                    if row is not None:
+                        _, answer, _, _ = self.conversation(conn, row)
+                        return {"text": answer[:RESULT_CHARS] or QODER_NO_ANSWER,
+                                "truncated": len(answer) > RESULT_CHARS}
+        except Absent:
+            raise
+        except QODER_SOURCE_ERRORS as exc:
+            raise Unavailable("Devin 答复暂不可读取") from exc
+        raise ValueError("会话不存在或已隐藏")
+
+    def resume(self, session_id):
+        sid = local_id(session_id, self.PREFIX)
+        if not sid:
+            return None
+        try:
+            with closing(self.connect()) as conn:
+                row = self.lookup(conn, sid)
+        except Absent:
+            return None
+        except QODER_SOURCE_ERRORS as exc:
+            raise Unavailable("Devin 会话数据库暂不可读取") from exc
+        if row is None:
+            return None
+        return resume_command(
+            "devin", "/Applications/Devin.app/Contents/Resources/app/extensions/windsurf/devin/bin/devin",
+            "--resume", sid, row["working_directory"],
+        )
+
+
 # ---------- all sources ----------
 
 # Register a reader factory here to add an agent. Every reader exposes the same
 # contract: agent, label, limitation, sessions(now), result(id), resume(id), and
 # owns the session-ID prefix it emits.
-READER_FACTORIES = {"claude": ClaudeReader, "qoder": QoderReader}
+READER_FACTORIES = {"claude": ClaudeReader, "qoder": QoderReader, "kimi": KimiReader, "devin": DevinReader}
 
 
 def temp_roots():

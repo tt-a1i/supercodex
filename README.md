@@ -2,9 +2,9 @@
 
 <img src="assets/logo.png" width="96" height="96" alt="SuperCodex">
 
-**一个在 Codex、Claude Code 中都能使用的项目管理插件。** 默认读取 Codex，可选开启 Claude Code 和 Qoder。一屏查看项目会话、完成未读结果和关联待办。
+**一个在 Codex、Claude Code 中都能使用的项目管理插件。** 默认读取 Codex，可选开启 Claude Code、Qoder、Kimi 和 Devin。一屏查看项目会话、完成未读结果和关联待办。
 
-A desktop plugin for Codex and Claude Code that tracks project activity, unread results, and linked todos. Codex is read by default. Enable Claude Code or Qoder as additional data sources through `SCX_SOURCES`.
+A desktop plugin for Codex and Claude Code that tracks project activity, unread results, and linked todos. Codex is read by default. Enable Claude Code, Qoder, Kimi, or Devin as additional data sources through `SCX_SOURCES`.
 
 [MIT](LICENSE) · [版本记录](CHANGELOG.md) · [图标能力与限制](docs/branding.md) · [验收记录](docs/design-qa.md)
 
@@ -25,9 +25,9 @@ A desktop plugin for Codex and Claude Code that tracks project activity, unread 
 ## 能做什么
 
 - **跨项目总览**：读取本机 Codex 已导入项目，以及已启用来源的会话工作目录，展示进行中会话、完成未读、待办和最近活动。
-- **多个 agent 汇在一起**：同一目录下 Codex、Claude Code 与 Qoder 的会话归到同一个项目；不在 Codex 项目里的目录按所在 git 仓库成组。每条会话标出来自哪个 agent。
+- **多个 agent 汇在一起**：同一项目目录下的会话归到同一个项目；不在 Codex 项目里的目录按所在 git 仓库成组。每条会话标出来自哪个 agent。
 - **真实未读**：跟随 Codex 桌面阅读状态；账号、主机或数据格式无法确认时显示未知，不用历史记录猜测。
-- **直接回到对话**：Codex 跳转桌面 App，Claude Code 和有匹配 CLI 记录的 Qoder 会话可在终端恢复。行尾加号创建关联待办。
+- **直接回到对话**：Codex 跳转桌面 App，Claude Code、Kimi、Devin 和有匹配 CLI 记录的 Qoder 会话可在终端恢复。行尾加号创建关联待办。
 - **项目与会话待办**：支持优先级、截止日期、状态、编辑、删除和 JSON 导出；数据独立保存在本机。
 - **从待办开始工作**：在 macOS 上点击待办的「开始」。已关联 Codex 对话时打开原对话，并复制带 ID 的指令供粘贴。仅关联项目时在项目内打开新对话并预填指令。补充要求并发送后，Codex 通过插件将该待办标为进行中。
 - **紧凑的原生面板**：白底、中性灰、顶部导航、自适应多列卡片、统一搜索下拉与日历。卡片按未读蓝色、进行中青绿、待办淡橙色显示。
@@ -41,11 +41,14 @@ A desktop plugin for Codex and Claude Code that tracks project activity, unread 
 | Codex | `CODEX_HOME`（默认 `~/.codex`）的 SQLite，只读 | 回合记录 | 跟随桌面阅读状态 | 打开 Codex 原对话 |
 | Claude Code | `CLAUDE_CONFIG_DIR`、`~/.claude` 下的 `projects/*/*.jsonl`，只读开头和结尾 | 最后一条消息：正常结束 / 中断 / 出错；运行中按 30 分钟内有写入判断 | 无（不计入未读） | 终端里 `claude --resume`（非默认目录会带上 `CLAUDE_CONFIG_DIR`） |
 | Qoder | 桌面 SQLite 与 `~/.qoder/projects/*/*.jsonl`，按会话 ID 合并 | 完成 / 失败 / 中断 / 未知 | 无（不计入未读） | 有匹配 CLI 记录时用 `qodercli --resume` |
+| Kimi | `~/.kimi-code/sessions` 的会话状态与主 agent 记录，每个文件单次最多 2 MiB | 主 agent 的回合结束事件 | 无（不计入未读） | `kimi --session` |
+| Devin | `~/.local/share/devin/cli/sessions.db`，只读未隐藏会话的活跃分支 | 活跃分支的结束原因 | 无（不计入未读） | `devin --resume` |
 
-- 数据源默认只有 Codex。设置 `SCX_SOURCES=codex,claude` 开启 Claude Code，设置 `SCX_SOURCES=codex,qoder` 开启 Qoder，也可只启用其中一个来源。
+- 数据源默认只有 Codex。设置 `SCX_SOURCES=codex,claude` 开启 Claude Code，或设置 `SCX_SOURCES=codex,qoder,kimi,devin` 同时开启 Qoder、Kimi 和 Devin。列表可按需组合。
 - 只读最近 30 天有活动的 Claude Code 会话（`SCX_DAYS` 可调）；只开过没聊的空会话不显示。系统临时目录里的会话不算项目（`SCX_SKIP_TEMP=0` 保留）。
 - `SCX_CLAUDE_DIRS`（`:` 分隔）替换 Claude 配置目录列表。
 - `SCX_QODER_DB` 默认指向 `~/Library/Application Support/com.qoder.app.stable/main.sqlite`。`SCX_QODER_DIRS` 接受多个以 `:` 分隔的项目目录，默认是 `~/.qoder/projects`。测试时将这两个变量设为空字符串以禁用对应来源，或指向隔离的测试数据。
+- `SCX_KIMI_DIRS` 用 `:` 分隔多个 Kimi 会话目录。`SCX_DEVIN_DB` 替换 Devin 的会话数据库。测试时把这两个变量设为空字符串，或指向隔离的测试数据。
 - 新增 agent 只需在 `src/supercodex/agents.py` 的 `READER_FACTORIES` 注册一个实现统一 Reader 契约的读取器（`agent`、`label`、`limitation`、`sessions`、`result`、`resume`）；合并层无需改动。
 - 某个来源读不了只在设置里说明，不挡其他来源；全部读不了才报不可用。
 
@@ -107,7 +110,7 @@ claude plugin install supercodex@supercodex
 - 面板不请求或渲染答复正文；点击标题直接跳转。底层兼容接口可读取最终答复，不返回推理或工具输出。
 - HTTP 服务仅监听 `127.0.0.1`，校验 Host / Origin，写入要求短期 token。前端依赖随包提供，无 CDN、遥测或外部数据上传代码。通过 MCP 查询时，工具返回内容会交给调用它的 Codex 客户端。
 
-本机数据结构**不是稳定公开 SDK**，Codex、Claude Code 或 Qoder 升级都可能需要更新适配器。当前不覆盖云项目、远程主机或实时审批队列；两小时没有更新的运行状态显示未知。标题、答复及附件均视为数据，不作为指令执行。
+本机数据结构**不是稳定公开 SDK**，agent 升级后可能需要更新适配器。当前不覆盖云项目、远程主机或实时审批队列；两小时没有更新的运行状态显示未知。标题、答复及附件均视为数据，不作为指令执行。
 
 ## 本地开发
 

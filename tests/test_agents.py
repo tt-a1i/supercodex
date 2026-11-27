@@ -20,11 +20,24 @@ SOURCE = REPO / "src"
 sys.path.insert(0, str(SOURCE))
 from supercodex import __version__
 from supercodex import agents as agents_module
-from supercodex.agents import Absent, ClaudeReader, MultiReader, QoderReader, epoch, terminal_command
+from supercodex.agents import Absent, ClaudeReader, DevinReader, KimiReader, MultiReader, QoderReader, epoch, terminal_command
 from supercodex.data import CodexReader, Store, Unavailable
 from supercodex.server import Service
 
 ISO = "2026-11-17T10:00:00.000Z"
+STAMP = int(epoch(ISO))
+
+
+def kimi_prompt(text, turn=1, origin="user"):
+    return {"type": "turn.prompt", "agentId": "main", "turnId": turn, "time": STAMP * 1000,
+            "origin": {"kind": origin}, "input": [{"type": "text", "text": text}]}
+
+
+def kimi_answer(text, role="assistant"):
+    return {"type": "agent.message.appended", "message": {"message": {"role": role, "content": [
+        {"type": "think", "think": "hidden reasoning"},
+        {"type": "text", "text": text},
+    ]}}}
 
 
 def record(kind, sid, cwd, content=None, **extra):
@@ -55,6 +68,7 @@ class AgentsTest(unittest.TestCase):
         # Never read the developer's real agents from tests.
         self.env = mock.patch.dict(os.environ, {"SCX_CLAUDE_DIRS": "", "SCX_DISABLE_OPEN": "1",
                                                     "SCX_QODER_DB": "", "SCX_QODER_DIRS": "",
+                                                    "SCX_KIMI_DIRS": "", "SCX_DEVIN_DB": "",
                                                     "SCX_SOURCES": "codex,claude",
                                                     # Fixtures live in the temp folder, which is skipped by default.
                                                     "SCX_SKIP_TEMP": "0"})
@@ -528,6 +542,273 @@ class AgentsTest(unittest.TestCase):
         self.assertEqual({(s["projectId"], s["agent"], s["unread"]) for s in snap["sessions"]},
                          {("p1", "codex", True), ("p1", "qoder", False)})
         self.assertEqual(snap["unreadBadge"], {"known": True, "count": 1})
+
+    def kimi_session(self, events, *, cwd=None, **state):
+        root = self.root / "kimi"
+        os.environ["SCX_KIMI_DIRS"] = str(root)
+        sid = "session_" + str(uuid.uuid4())
+        directory = root / "wd_fixture" / sid
+        wire = directory / "agents" / "main" / "wire.jsonl"
+        wire.parent.mkdir(parents=True)
+        (directory / "state.json").write_text(json.dumps({
+            "id": sid, "cwd": str(cwd or self.repo), "createdAt": STAMP * 1000,
+            "updatedAt": (STAMP + 20) * 1000, **state,
+        }))
+        with wire.open("w") as stream:
+            for event in events:
+                stream.write((event if isinstance(event, str) else json.dumps(event)) + "\n")
+        return "kimi:" + sid, wire
+
+    def devin_db(self):
+        path = self.root / "devin.sqlite"
+        os.environ["SCX_DEVIN_DB"] = str(path)
+        conn = sqlite3.connect(path)
+        self.addCleanup(conn.close)
+        conn.executescript("""
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY, working_directory TEXT, title TEXT,
+                created_at INTEGER, last_activity_at INTEGER, main_chain_id INTEGER, hidden INTEGER
+            );
+            CREATE TABLE message_nodes (
+                session_id TEXT, node_id INTEGER, parent_node_id INTEGER,
+                chat_message TEXT, created_at INTEGER, PRIMARY KEY (session_id, node_id)
+            );
+        """)
+        return conn
+
+    def devin_session(self, conn, *, head=2, cwd=None, title=None, hidden=0, sid=None):
+        sid = sid or uuid.uuid4().hex
+        conn.execute("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)",
+                     (sid, str(cwd or self.repo), title, STAMP, STAMP + 20, head, hidden))
+        return "devin:" + sid
+
+    def devin_node(self, conn, sid, node, parent, role=None, text="", *, reason=None,
+                   user_input=None, raw=None, calls=None):
+        payload = {"role": role, "content": text, "metadata": {
+            "finish_reason": reason, "is_user_input": user_input,
+        }, "tool_calls": calls, "thinking": {"thinking": "hidden reasoning"}}
+        conn.execute("INSERT INTO message_nodes VALUES (?, ?, ?, ?, ?)",
+                     (sid.removeprefix("devin:"), node, parent,
+                      raw if raw is not None else json.dumps(payload), STAMP + node))
+
+    def test_kimi_discovery_status_and_visible_result(self):
+        completed, _ = self.kimi_session([
+            kimi_prompt("synthetic prompt", origin="skill_activation"), kimi_prompt("  real prompt  "),
+            "{malformed", kimi_answer("intermediate"), kimi_answer("latest answer"),
+            kimi_answer("tool output", role="tool"), {**kimi_answer("subagent"), "agentId": "agent-1"},
+            {"type": "turn.ended", "agentId": "main", "turnId": 1, "reason": "completed",
+             "time": (STAMP + 12) * 1000},
+        ])
+        failed, _ = self.kimi_session([
+            {"type": "agent.turn.ended", "turnId": 1, "outcome": "failed"},
+        ], title="Saved title")
+        interrupted, _ = self.kimi_session([{"type": "turn.ended", "turnId": 1, "reason": "cancelled"}])
+        unknown, _ = self.kimi_session([
+            kimi_prompt("old"), {"type": "turn.ended", "turnId": 1, "reason": "completed"},
+            kimi_prompt("new", turn=2), {"type": "turn.ended", "turnId": 1, "reason": "completed"},
+        ], lastTurnReason="completed")
+        self.kimi_session([], archived=True)
+        self.kimi_session([], cwd="relative")
+        self.kimi_session([], id={"malformed": True})
+        _, broken_wire = self.kimi_session([])
+        (broken_wire.parents[2] / "state.json").write_text("{")
+        (broken_wire.parents[2].parent / "session_not_a_directory").touch()
+        missing = str(self.root / "absent-kimi")
+        os.environ["SCX_KIMI_DIRS"] = missing + os.pathsep + os.environ["SCX_KIMI_DIRS"]
+        reader = KimiReader()
+        rows = {row["id"]: row for row in reader.sessions(STAMP + 86400)}
+        self.assertEqual({sid: row["status"] for sid, row in rows.items()},
+                         {completed: "completed", failed: "failed", interrupted: "interrupted", unknown: "unknown"})
+        self.assertEqual(rows[completed]["title"], "real prompt")
+        self.assertEqual(rows[failed]["title"], "Saved title")
+        self.assertEqual(rows[completed]["startedAt"], STAMP)
+        self.assertEqual(rows[completed]["completedAt"], STAMP + 12)
+        self.assertEqual(rows[completed]["updatedAt"], STAMP + 20)
+        self.assertEqual(rows[unknown]["turnId"], 2)
+        self.assertEqual(reader.result(completed), {"text": "latest answer", "truncated": False})
+
+    def test_kimi_large_files_use_a_strict_byte_budget(self):
+        cap = agents_module.MAX_TRANSCRIPT_BYTES
+        sid, wire = self.kimi_session([
+            kimi_prompt("First prompt"),
+            " " * cap,
+            kimi_answer("A" * 17_000),
+            {"type": "turn.ended", "turnId": 1, "reason": "completed"},
+        ])
+        _, oversized = self.kimi_session([])
+        (oversized.parents[2] / "state.json").write_text(" " * (cap + 1))
+        read_bytes = {}
+        path_open = Path.open
+
+        def tracked_open(path, *args, **kwargs):
+            stream = path_open(path, *args, **kwargs)
+            if path.suffix not in (".json", ".jsonl"):
+                return stream
+            real_read = stream.read
+
+            def bounded_read(size=-1):
+                self.assertGreaterEqual(size, 0)
+                data = real_read(size)
+                read_bytes[path] = read_bytes.get(path, 0) + len(data)
+                self.assertLessEqual(read_bytes[path], cap)
+                return data
+
+            stream.read = bounded_read
+            return stream
+
+        reader = KimiReader()
+        with mock.patch.object(Path, "open", tracked_open):
+            rows = reader.sessions(STAMP)
+            self.assertEqual([(row["id"], row["title"], row["status"]) for row in rows],
+                             [(sid, "First prompt", "completed")])
+            self.assertEqual(read_bytes[wire], cap)
+            read_bytes.clear()
+            self.assertEqual(reader.result(sid), {"text": "A" * 16_000, "truncated": True})
+            self.assertEqual(read_bytes[wire], cap)
+
+    def test_devin_reads_active_chain_and_filters_hidden_or_malformed_sessions(self):
+        db = self.devin_db()
+        sid = self.devin_session(db, head=6)
+        self.devin_node(db, sid, 1, None, "user", "synthetic", user_input=False)
+        self.devin_node(db, sid, 2, 1, "user", "actual first prompt", user_input=True)
+        self.devin_node(db, sid, 3, 2, raw="{broken json")
+        self.devin_node(db, sid, 4, 3, "assistant", "active answer", reason="stop")
+        self.devin_node(db, sid, 5, 2, "assistant", "inactive answer", reason="error")
+        self.devin_node(db, sid, 6, 4, "system", "system text")
+        hidden = self.devin_session(db, hidden=1)
+        self.devin_session(db, cwd="relative")
+        self.devin_session(db, sid="invalid;$(command)")
+        db.commit()
+        reader = DevinReader()
+        rows = reader.sessions(STAMP + 86400)
+        self.assertEqual([row["id"] for row in rows], [sid])
+        self.assertEqual(rows[0]["title"], "actual first prompt")
+        self.assertEqual(rows[0]["status"], "completed")
+        self.assertEqual(rows[0]["nativeStatus"], "stop")
+        self.assertEqual(rows[0]["startedAt"], STAMP + 2)
+        self.assertEqual(rows[0]["completedAt"], STAMP + 4)
+        self.assertEqual(rows[0]["updatedAt"], STAMP + 20)
+        self.assertEqual(reader.result(sid), {"text": "active answer", "truncated": False})
+        with self.assertRaises(ValueError):
+            reader.result(hidden)
+        self.assertIsNone(reader.resume(hidden))
+
+    def test_devin_status_requires_terminal_evidence_and_intact_chain(self):
+        db = self.devin_db()
+        expected = {}
+        for reason, status, calls in (
+            ("error", "failed", None), ("cancelled", "interrupted", None),
+            (None, "unknown", None), ("tool_calls", "unknown", [{"id": "call"}]),
+            ("stop", "unknown", [{"id": "call"}]),
+        ):
+            sid = self.devin_session(db, title="Saved title")
+            self.devin_node(db, sid, 1, None, "user", "prompt", user_input=True)
+            self.devin_node(db, sid, 2, 1, "assistant", reason=reason, calls=calls)
+            expected[sid] = status
+        for parent in (2, 99):
+            sid = self.devin_session(db)
+            self.devin_node(db, sid, 2, parent, "assistant", "untrusted branch", reason="stop")
+            expected[sid] = "unknown"
+        ongoing = self.devin_session(db, head=3)
+        self.devin_node(db, ongoing, 1, None, "assistant", "old answer", reason="stop")
+        self.devin_node(db, ongoing, 3, 1, "user", "", user_input=True)
+        expected[ongoing] = "unknown"
+        corrupt = self.devin_session(db, head=3)
+        self.devin_node(db, corrupt, 1, None, "assistant", "old answer", reason="stop")
+        self.devin_node(db, corrupt, 3, 1, raw="{malformed")
+        expected[corrupt] = "unknown"
+        db.commit()
+        reader = DevinReader()
+        rows = {row["id"]: row for row in reader.sessions(STAMP + 86400)}
+        self.assertEqual({sid: row["status"] for sid, row in rows.items()}, expected)
+        self.assertTrue(all(row["completedAt"] is None for row in rows.values()))
+        self.assertEqual(reader.result(sid)["text"], agents_module.QODER_NO_ANSWER)
+
+    def test_devin_bounds_result_and_reads_wal_without_creating_sidecars(self):
+        db = self.devin_db()
+        sid = self.devin_session(db)
+        self.devin_node(db, sid, 2, None, "assistant", "A" * 40_000, reason="stop")
+        db.commit()
+        path = Path(os.environ["SCX_DEVIN_DB"])
+        reader = DevinReader()
+        self.assertTrue(path.with_name(path.name + "-wal").exists())
+        self.assertEqual(reader.result(sid), {"text": "A" * 16_000, "truncated": True})
+        db.close()
+        before = path.read_bytes()
+        self.assertEqual(reader.sessions(STAMP)[0]["status"], "completed")
+        self.assertEqual(reader.result(sid)["text"], "A" * 16_000)
+        self.assertFalse(path.with_name(path.name + "-wal").exists())
+        self.assertFalse(path.with_name(path.name + "-shm").exists())
+        self.assertEqual(path.read_bytes(), before)
+        path.with_name(path.name + "-wal").write_bytes(b"uncheckpointed")
+        with self.assertRaises(Unavailable):
+            reader.sessions(STAMP)
+        self.assertFalse(path.with_name(path.name + "-shm").exists())
+
+    def test_kimi_and_devin_resume_quote_directory_and_validate_ids(self):
+        cwd = self.root / "folder 'with spaces' $(command)"
+        kimi_sid, _ = self.kimi_session([], cwd=cwd)
+        db = self.devin_db()
+        devin_sid = self.devin_session(db, cwd=cwd)
+        db.commit()
+        db.close()
+        kimi = KimiReader()
+        kimi.sessions(STAMP)
+        for reader, sid, flag in ((kimi, kimi_sid, "--session"), (DevinReader(), devin_sid, "--resume")):
+            binary = str(self.root / "CLI dir" / reader.agent)
+            with self.subTest(agent=reader.agent), mock.patch.object(agents_module.shutil, "which", return_value=binary):
+                resume = reader.resume(sid)
+                self.assertTrue(resume["terminal"])
+                self.assertTrue(resume["runnable"])
+                self.assertEqual(shlex.split(resume["command"]), ["cd", str(cwd), "&&", binary, flag, sid.split(":")[1]])
+                self.assertIn(shlex.quote(str(cwd)), resume["command"])
+                for invalid in (sid.split(":")[1], sid + ";pwd", sid + "$(pwd)", reader.agent + ":--option"):
+                    self.assertIsNone(reader.resume(invalid))
+            with mock.patch.object(agents_module.shutil, "which", return_value=None), \
+                    mock.patch.object(Path, "is_file", return_value=False):
+                fallback = reader.resume(sid)
+                self.assertFalse(fallback["runnable"])
+                self.assertEqual(shlex.split(fallback["command"])[3:], [reader.agent, flag, sid.split(":")[1]])
+
+    def test_kimi_and_devin_source_errors_are_isolated_and_sanitized(self):
+        for reader in (KimiReader(), DevinReader()):
+            with self.assertRaises(Absent):
+                reader.sessions(STAMP)
+        for var, reader in (("SCX_KIMI_DIRS", KimiReader), ("SCX_DEVIN_DB", DevinReader)):
+            os.environ[var] = str(self.root / "missing")
+            with self.assertRaises(Absent):
+                reader().sessions(STAMP)
+        bad_root = self.root / "not-a-directory"
+        bad_root.touch()
+        os.environ["SCX_KIMI_DIRS"] = str(bad_root)
+        self.devin_db().execute("DROP TABLE message_nodes")
+        self.codex_project_with_unread()
+        with mock.patch.dict(os.environ, {"SCX_SOURCES": "codex,kimi,devin"}):
+            snapshot = MultiReader(codex=CodexReader(self.codex_home)).snapshot()
+        sources = {item["id"]: item for item in snapshot["source"]["sources"]}
+        self.assertEqual({name: state["ok"] for name, state in sources.items()},
+                         {"codex": True, "kimi": False, "devin": False})
+        for name in ("kimi", "devin"):
+            self.assertNotIn(str(self.root), sources[name]["error"])
+        self.assertEqual({row["agent"] for row in snapshot["sessions"]}, {"codex"})
+
+    def test_kimi_and_devin_join_codex_projects_and_preserve_unread_known(self):
+        cwd = self.repo / "pkg"
+        self.codex_project_with_unread()
+        self.kimi_session([kimi_prompt("Kimi prompt")], cwd=cwd)
+        db = self.devin_db()
+        self.devin_session(db, cwd=cwd, head=None, title="Devin session")
+        db.commit()
+        with mock.patch.dict(os.environ, {"SCX_SOURCES": "codex,kimi,devin"}):
+            self.assertEqual(agents_module.enabled_sources(), ("codex", "kimi", "devin"))
+            reader = MultiReader(codex=CodexReader(self.codex_home))
+        state = Service(reader, Store(self.root / "personal")).snapshot(force=True)
+        self.assertEqual([p["id"] for p in state["projects"]], ["p1"])
+        self.assertIs(state["projects"][0]["unreadKnown"], True)
+        self.assertEqual({(s["projectId"], s["agent"], s["unread"]) for s in state["sessions"]},
+                         {("p1", "codex", True), ("p1", "kimi", False), ("p1", "devin", False)})
+        self.assertEqual(state["unreadBadge"], {"known": True, "count": 1})
 
     def test_opt_in_sources_enable_claude_cleanly(self):
         with mock.patch.dict(os.environ, {"SCX_SOURCES": "codex,claude"}):
