@@ -1,4 +1,4 @@
-"""Read-only adapters for agents besides Codex, currently Claude Code transcripts.
+"""Read-only adapters for agents besides Codex.
 
 The transcript format is not a public API. Read only what the dashboard shows
 (folder, title, last turn state, final answer), never tool output or reasoning,
@@ -12,13 +12,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
+import sqlite3
+import stat
 import tempfile
 import threading
 import time
+from contextlib import closing
 from datetime import datetime
+from itertools import chain
 from pathlib import Path
 
 from .data import CodexReader, Unavailable, display_title, match_root
@@ -42,7 +47,7 @@ class Absent(Unavailable):
 
 
 def enabled_sources():
-    """Codex by default; opt in to direct readers with SCX_SOURCES=codex,claude."""
+    """Codex by default; opt in to other direct readers via SCX_SOURCES."""
     raw = (os.environ.get("SCX_SOURCES") or "").strip()
     known = ("codex", *READER_FACTORIES)
     names = [s.strip() for s in raw.split(",")] if raw else ["codex"]
@@ -341,12 +346,383 @@ class ClaudeReader:
         return {"command": f"cd {shlex.quote(cwd)} && {env}claude --resume {sid}", "runnable": True}
 
 
+# ---------- Qoder ----------
+
+QODER_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE | re.ASCII)
+QODER_RECORD_TYPES = ("user", "assistant", "system", "progress", "attachment")
+QODER_STATES = ("completed", "failed", "interrupted")
+QODER_SOURCE_ERRORS = (OSError, sqlite3.Error, TypeError, ValueError, RuntimeError)
+QODER_NO_ANSWER = "本轮暂无可读取的助手答复。"
+QODER_TITLE_FIELDS = dict(TITLES)
+
+# Older desktop rows keep the role in the JSON payload. Voice messages are
+# stored alongside the main conversation.
+QODER_ROLE = """COALESCE(m.role, json_extract(
+    CASE WHEN json_valid(m.payload_json) THEN m.payload_json ELSE '{}' END, '$.role'))"""
+QODER_LATEST = f"""
+    SELECT s.session_id, s.title, s.cwd, s.created_at, s.updated_at,
+           s.archived, s.archived_at, s.deleted_at,
+           m.turn_id, m.sequence, m.status, {QODER_ROLE} AS role,
+           m.turn_started_at, m.updated_at AS message_updated_at
+    FROM chat_sessions AS s
+    LEFT JOIN chat_session_messages AS m ON m.rowid = (
+        SELECT m.rowid FROM chat_session_messages AS m
+        WHERE m.session_id = s.session_id AND s.archived = 0
+          AND s.archived_at IS NULL AND s.deleted_at IS NULL
+          AND COALESCE(m.message_stream, '') <> 'voice'
+          AND {QODER_ROLE} IN ('user', 'assistant')
+          AND ({QODER_ROLE} = 'assistant' OR COALESCE(m.has_visible_content, 1) <> 0)
+        ORDER BY m.sequence DESC, m.rowid DESC LIMIT 1
+    )
+"""
+
+
+def qoder_timestamp(value):
+    if isinstance(value, (int, float)) and math.isfinite(value):
+        # Desktop message timestamps are millisecond epochs. Session timestamps
+        # can also be ISO strings or SQLite's UTC timestamp strings.
+        return value / 1000 if abs(value) >= 100_000_000_000 else value
+    if isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?", value):
+        value += "Z"
+    try:
+        return epoch(value)
+    except (OverflowError, OSError):
+        return None
+
+
+def qoder_cwd(value):
+    return isinstance(value, str) and "\0" not in value and os.path.isabs(value)
+
+
+def qoder_session(sid, cwd, title, status, native, turn, updated, started, completed):
+    return {
+        "id": "qoder:" + sid, "cwd": cwd, "title": display_title(title),
+        "status": status, "nativeStatus": native, "turnId": turn,
+        "updatedAt": updated, "startedAt": started,
+        "completedAt": completed if status == "completed" else None,
+    }
+
+
+def qoder_json(blob):
+    try:
+        item = json.loads(blob)
+    except (ValueError, RecursionError):
+        return {}
+    return item if isinstance(item, dict) else {}
+
+
+def qoder_text(content):
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        return "\n".join(
+            block["text"] for block in content
+            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+        ).strip()
+    return ""
+
+
+def qoder_main(record):
+    return (is_main(record) and isinstance(record.get("message"), dict)
+            and not record.get("teamName") and not record.get("isCompactSummary"))
+
+
+def qoder_prompt(record):
+    if record.get("type") != "user" or not qoder_main(record):
+        return ""
+    content = content_of(record)
+    if isinstance(content, list) and any(
+        isinstance(block, dict) and block.get("type") == "tool_result" for block in content
+    ):
+        return ""
+    text = qoder_text(content)
+    return "" if text.startswith((INTERRUPTED, "[live-thinking-handoff:", "<local-command-", "<system-reminder>")) else text
+
+
+def qoder_transcript(path, size):
+    """Read the head and newest records, expanding the tail within a 2 MiB budget."""
+    with path.open("rb") as source:
+        head = source.read(HEAD_BYTES)
+        if size <= HEAD_BYTES:
+            return qoder_records(head, path.stem)
+        start = max(len(head), size - TAIL_BYTES)
+        source.seek(start)
+        tail = source.read(size - start)
+        if start == len(head):
+            return qoder_records(head + tail, path.stem)
+        parsed = qoder_records(head, path.stem, tail)
+        _, branch, _, complete = parsed
+        if branch and (complete or size > MAX_TRANSCRIPT_BYTES) and any(qoder_prompt(item) for item in branch):
+            return parsed
+        # A long line or an older active leaf can fall outside the normal tail.
+        end_of_gap = start
+        start = max(len(head), end_of_gap - (MAX_TRANSCRIPT_BYTES - len(head) - len(tail)))
+        source.seek(start)
+        tail = source.read(end_of_gap - start) + tail
+        return qoder_records(head + tail, path.stem) if start == len(head) else qoder_records(head, path.stem, tail)
+
+
+def qoder_records(head, sid, tail=None):
+    def entries(blob):
+        for line in blob.split(b"\n"):
+            item = qoder_json(line)
+            if item.get("sessionId", item.get("session_id")) == sid:
+                yield item
+
+    first = list(entries(head))
+    recent = first if tail is None else list(entries(tail))
+    by_id, titles = {}, {}
+    active = False
+    leaf = None
+    for item in first if tail is None else chain(first, recent):
+        kind = item.get("type")
+        if not isinstance(kind, str):
+            continue
+        if kind in QODER_TITLE_FIELDS:
+            title = item.get(QODER_TITLE_FIELDS[kind])
+            if isinstance(title, str) and title.strip():
+                titles[kind] = title
+        ident = item.get("uuid")
+        if kind in QODER_RECORD_TYPES and isinstance(ident, str) and ident:
+            by_id[ident] = item
+    for item in recent:
+        if item.get("type") == "active-leaf" and ("leafUuid" in item or "leaf_uuid" in item):
+            candidate = item.get("leafUuid", item.get("leaf_uuid"))
+            if candidate is None or isinstance(candidate, str):
+                active, leaf = True, candidate
+    if not active:
+        leaf = next((item.get("uuid") for item in reversed(recent)
+                     if qoder_main(item) and isinstance(item.get("uuid"), str)), None)
+    branch, seen = [], set()
+    while isinstance(leaf, str) and leaf in by_id and leaf not in seen:
+        seen.add(leaf)
+        item = by_id[leaf]
+        if qoder_main(item):
+            branch.append(item)
+        leaf = item.get("logicalParentUuid") if item.get("subtype") == "compact_boundary" else None
+        leaf = leaf or item.get("parentUuid")
+    # An explicit leaf outside the bytes we read must not select a sibling.
+    title = next((titles[kind] for kind, _ in TITLES if kind in titles), None)
+    return first, branch, title, leaf is None
+
+
+def qoder_cli_status(last):
+    if last is None:
+        return "unknown", None
+    if last.get("type") == "assistant":
+        stop = message_of(last).get("stop_reason")
+        if last.get("isApiErrorMessage") is True:
+            return "failed", "api-error"
+        if isinstance(stop, str):
+            if stop in DONE_STOPS:
+                return "completed", stop
+            if stop in ("interrupted", "cancelled"):
+                return "interrupted", stop
+            if stop in ("failed", "error"):
+                return "failed", stop
+            return "unknown", stop
+    elif qoder_text(content_of(last)).startswith(INTERRUPTED):
+        return "interrupted", "interrupted"
+    return "unknown", None
+
+
+class QoderReader:
+    agent, label = "qoder", "Qoder"
+    limitation = "Qoder 会话不接入 Codex 阅读状态。只有能找到 CLI 会话记录时，才可在终端恢复对话。"
+    PREFIX = "qoder:"
+
+    def __init__(self):
+        database = os.environ.get("SCX_QODER_DB", "~/Library/Application Support/com.qoder.app.stable/main.sqlite")
+        projects = os.environ.get("SCX_QODER_DIRS", "~/.qoder/projects")
+        self.database = Path(database) if database else None
+        self.projects = [Path(path) for path in dict.fromkeys(projects.split(os.pathsep)) if path]
+        self.index = {}
+        self.lock = threading.Lock()
+
+    def connect(self):
+        path = self.database.expanduser().resolve()
+        wal, shm = (path.with_name(path.name + suffix) for suffix in ("-wal", "-shm"))
+        try:
+            wal_size = wal.stat().st_size
+        except FileNotFoundError:
+            wal_size = 0
+        sidecars = wal.is_file() and shm.is_file()
+        if not sidecars and wal_size:
+            raise sqlite3.OperationalError("WAL has data but the shared-memory sidecar is missing")
+        options = "?mode=ro" if sidecars else "?mode=ro&immutable=1"
+        conn = sqlite3.connect(path.as_uri() + options, uri=True, timeout=2)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def desktop_sessions(self):
+        rows, hidden = {}, set()
+        with closing(self.connect()) as conn:
+            for row in conn.execute(QODER_LATEST):
+                sid = row["session_id"]
+                if not isinstance(sid, str) or not SESSION_ID.fullmatch(sid):
+                    continue
+                if row["archived"] or row["archived_at"] is not None or row["deleted_at"] is not None:
+                    hidden.add(sid)
+                    continue
+                if not qoder_cwd(row["cwd"]) or not isinstance(row["title"], str):
+                    continue
+                native = row["status"] if isinstance(row["status"], str) else None
+                status = "unknown"
+                if native in QODER_STATES and (row["role"] == "assistant" or native != "completed"):
+                    status = native
+                created = qoder_timestamp(row["created_at"])
+                rows[sid] = qoder_session(
+                    sid, row["cwd"], row["title"], status, native, row["turn_id"],
+                    qoder_timestamp(row["updated_at"]) or created,
+                    qoder_timestamp(row["turn_started_at"]) or created,
+                    qoder_timestamp(row["message_updated_at"]),
+                )
+        return rows, hidden
+
+    def cli_sessions(self, root):
+        for path in root.glob("*/*.jsonl"):
+            sid = path.stem
+            if not QODER_ID.fullmatch(sid):
+                continue
+            try:
+                file_stat = path.stat()
+                if not stat.S_ISREG(file_stat.st_mode):
+                    continue
+                head, branch, title, complete = qoder_transcript(path, file_stat.st_size)
+            except FileNotFoundError:
+                continue  # Qoder can remove or rename a transcript while we scan.
+            last = branch[0] if branch else None
+            metadata = [item for item in head if qoder_main(item)]
+            cwd = next((item["cwd"] for item in chain(branch, metadata) if qoder_cwd(item.get("cwd"))), None)
+            if not cwd:
+                continue
+            prompt = next((item for item in branch if qoder_prompt(item)), None)
+            prompts = reversed(branch) if complete and branch else chain(metadata, reversed(branch))
+            first = next((text for item in prompts if (text := qoder_prompt(item))), None)
+            status, native = qoder_cli_status(last)
+            updated = qoder_timestamp(last.get("timestamp")) if last else None
+            yield sid, path, qoder_session(
+                sid, cwd, title or first, status, native, last.get("uuid") if last else None,
+                updated or file_stat.st_mtime, qoder_timestamp(prompt.get("timestamp")) if prompt else None, updated,
+            )
+
+    def sessions(self, now):
+        with self.lock:
+            desktop, hidden, cli = {}, set(), {}
+            errors, available = [], False
+            if self.database is not None:
+                try:
+                    self.database.expanduser().stat()
+                    desktop, hidden = self.desktop_sessions()
+                    available = True
+                except FileNotFoundError:
+                    pass
+                except QODER_SOURCE_ERRORS as exc:
+                    errors.append(("Qoder 桌面数据库暂不可读取", exc))
+            for directory in self.projects:
+                try:
+                    root = directory.expanduser()
+                    if not stat.S_ISDIR(root.stat().st_mode):
+                        raise NotADirectoryError
+                    rows = list(self.cli_sessions(root))
+                    available = True
+                    for sid, path, row in rows:
+                        if sid not in hidden and (sid not in cli or row["updatedAt"] > cli[sid][1]["updatedAt"]):
+                            cli[sid] = path, row, root
+                except FileNotFoundError:
+                    continue
+                except QODER_SOURCE_ERRORS as exc:
+                    errors.append(("Qoder CLI 会话目录暂不可读取", exc))
+            if not available:
+                self.index = {}
+                if errors:
+                    message, cause = errors[0]
+                    raise Unavailable(message) from cause
+                raise Absent("没有发现 Qoder 数据库或 CLI 会话目录")
+            self.index = {sid: (sid in desktop, cli.get(sid)) for sid in desktop.keys() | cli.keys()}
+            return list(({sid: entry[1] for sid, entry in cli.items()} | desktop).values())
+
+    def desktop_result(self, sid):
+        with closing(self.connect()) as conn:
+            latest = conn.execute(QODER_LATEST + " WHERE s.session_id = ?", (sid,)).fetchone()
+            if not latest or latest["archived"] or latest["archived_at"] is not None or latest["deleted_at"] is not None:
+                raise ValueError("会话不存在或已归档")
+            if latest["sequence"] is None or (latest["turn_id"] is None and latest["role"] != "assistant"):
+                return "", False
+            rows = conn.execute(f"""
+                SELECT substr(CAST(m.payload_json AS BLOB), 1, ?) AS payload
+                FROM chat_session_messages AS m
+                WHERE m.session_id = ? AND m.turn_id IS ?
+                  AND m.sequence <= ? AND (? IS NOT NULL OR m.sequence = ?)
+                  AND {QODER_ROLE} = 'assistant' AND COALESCE(m.has_visible_content, 1) <> 0
+                  AND COALESCE(m.message_stream, '') <> 'voice'
+                ORDER BY m.sequence DESC, m.rowid DESC
+            """, (MAX_TRANSCRIPT_BYTES + 1, sid, latest["turn_id"], latest["sequence"],
+                  latest["turn_id"], latest["sequence"]))
+            for row in rows:
+                payload = row["payload"]
+                if payload and len(payload) > MAX_TRANSCRIPT_BYTES:
+                    return "", True
+                record = qoder_json(payload or b"")
+                answer = qoder_text(record.get("parts", record.get("text")))
+                if answer:
+                    return answer, False
+        return "", False
+
+    def result(self, session_id):
+        sid = session_id.removeprefix(self.PREFIX)
+        found = self.index.get(sid)
+        if found is None:
+            raise ValueError("会话不存在或不属于已识别的项目")
+        desktop, cli = found
+        truncated = False
+        if desktop:
+            try:
+                text, truncated = self.desktop_result(sid)
+            except (OSError, sqlite3.Error, TypeError) as exc:
+                raise Unavailable("Qoder 桌面答复暂不可读取") from exc
+        else:
+            path = cli[0]
+            try:
+                _, branch, _, _ = qoder_transcript(path, path.stat().st_size)
+            except QODER_SOURCE_ERRORS as exc:
+                raise Unavailable("Qoder CLI 答复暂不可读取") from exc
+            text = ""
+            for item in branch:
+                if qoder_prompt(item):
+                    break
+                if item.get("type") == "assistant" and item.get("isApiErrorMessage") is not True:
+                    text = qoder_text(content_of(item))
+                    if text:
+                        break
+        return {"text": text[:16000] or QODER_NO_ANSWER, "truncated": truncated or len(text) > 16000}
+
+    def resume(self, session_id):
+        sid = session_id.removeprefix(self.PREFIX)
+        found = self.index.get(sid)
+        if not QODER_ID.fullmatch(sid) or not found or not found[1]:
+            return None
+        path, row, root = found[1]
+        config = ""
+        try:
+            if not path.is_file():
+                return None
+            if root.name == "projects":
+                config_root = root.resolve().parent
+                if config_root != (Path.home() / ".qoder").resolve():
+                    config = f" --config-dir {shlex.quote(str(config_root))}"
+        except (OSError, RuntimeError):
+            return None
+        command = f"qodercli{config} --cwd {shlex.quote(row['cwd'])} --resume {sid}"
+        return {"command": command, "terminal": True, "runnable": True}
+
+
 # ---------- all sources ----------
 
 # Register a reader factory here to add an agent. Every reader exposes the same
 # contract: agent, label, limitation, sessions(now), result(id), resume(id), and
 # owns the session-ID prefix it emits.
-READER_FACTORIES = {"claude": ClaudeReader}
+READER_FACTORIES = {"claude": ClaudeReader, "qoder": QoderReader}
 
 
 def temp_roots():

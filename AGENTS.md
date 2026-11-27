@@ -1,6 +1,6 @@
 # SuperCodex 维护约定
 
-本仓库独立维护项目总控台插件（默认读取 Codex，可选直接读取 Claude Code；未来 agent 通过 `READER_FACTORIES` 注册直接读取器）；仓库根目录即插件根目录。源码、测试、插件清单和维护文档在这里修改和提交。所有运行代码集中在 `src/supercodex/`，前端在其 `web/` 子目录；Logo 在 `assets/`，维护文档在 `docs/`。不在仓库根目录散放运行代码，不创建快捷方式、兼容符号链接或重复源码。
+本仓库独立维护项目总控台插件（默认读取 Codex，可选直接读取 Claude Code 和 Qoder）；仓库根目录即插件根目录。源码、测试、插件清单和维护文档在这里修改和提交。所有运行代码集中在 `src/supercodex/`，前端在其 `web/` 子目录；Logo 在 `assets/`，维护文档在 `docs/`。不在仓库根目录散放运行代码，不创建快捷方式、兼容符号链接或重复源码。
 
 ## 产品与视觉
 
@@ -22,10 +22,10 @@
 
 ## 数据边界
 
-- 所有 agent 数据都只读：Codex SQLite 用 `mode=ro`（缺 WAL 旁路文件时 `immutable=1`），Claude Code 会话文件只读开头和结尾。数据源默认只有 Codex；`ClaudeReader` 通过 `SCX_SOURCES=codex,claude` 启用，未设置或为空时只读 Codex。各 agent 的适配放在 `src/supercodex/agents.py`，一个来源失败不得挡住其他来源。
+- 所有 agent 数据都只读。Codex 和 Qoder SQLite 用 `mode=ro`，缺 WAL 旁路文件且主库数据完整时用 `immutable=1`。Claude Code 和 Qoder 会话文件只读开头和结尾。用 `SCX_SOURCES=codex,claude` 启用 `ClaudeReader`，用 `SCX_SOURCES=codex,qoder` 启用 `QoderReader`。未设置或为空时只读 Codex。一个来源失败不得挡住其他来源。
 - 新增直接读取器只需在 `READER_FACTORIES` 注册并实现统一 Reader 契约（`agent`、`label`、`limitation`、`sessions(now)`、`result(id)`、`resume(id)` 及自身会话号前缀），`MultiReader` 合并层无需改动。
-- 只有 Codex 有阅读状态；其他 agent 的会话不计入未读，也不让项目未读变成未知。Claude Code 的恢复命令由本插件按校验过的会话号与引号转义后的目录生成。
-- 测试不得读取开发者本机的真实 agent 数据：用 `SCX_CLAUDE_DIRS=""`、`SCX_SOURCES=codex` 或注入的读取器隔离。
+- 只有 Codex 有阅读状态。其他 agent 的会话不计入未读，也不让项目未读变成未知。生成 Claude Code 和 Qoder 恢复命令前先校验会话号并对目录做 shell 转义。Qoder 只为有匹配 CLI 记录的会话生成恢复命令。
+- 测试须隔离所有真实 agent 数据。将 `SCX_CLAUDE_DIRS`、`SCX_QODER_DB` 和 `SCX_QODER_DIRS` 设为空字符串或指向测试数据，通过临时目录或注入读取器隔离 Codex。
 - Codex 原生数据库和阅读状态只读。个人待办、置顶及历史处理记录保存在独立的 `~/.local/share/supercodex/`，不得把运行数据放进仓库。
 - 完成未读必须对齐 Codex App 阅读状态；历史 SQLite receipt 不代表当前桌面蓝点。账号、主机或 schema 无法确认时显示未知，不回退猜测。
 - 本轮完成不等于项目完成，处理确认不等于已读。当前界面不显示历史处理确认入口。

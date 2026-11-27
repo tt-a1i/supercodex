@@ -2,13 +2,16 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 import uuid
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
@@ -17,7 +20,7 @@ SOURCE = REPO / "src"
 sys.path.insert(0, str(SOURCE))
 from supercodex import __version__
 from supercodex import agents as agents_module
-from supercodex.agents import ClaudeReader, MultiReader, epoch, terminal_command
+from supercodex.agents import Absent, ClaudeReader, MultiReader, QoderReader, epoch, terminal_command
 from supercodex.data import CodexReader, Store, Unavailable
 from supercodex.server import Service
 
@@ -47,9 +50,11 @@ def tool_call(sid, cwd):
 class AgentsTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         # Never read the developer's real agents from tests.
         self.env = mock.patch.dict(os.environ, {"SCX_CLAUDE_DIRS": "", "SCX_DISABLE_OPEN": "1",
+                                                    "SCX_QODER_DB": "", "SCX_QODER_DIRS": "",
                                                     "SCX_SOURCES": "codex,claude",
                                                     # Fixtures live in the temp folder, which is skipped by default.
                                                     "SCX_SKIP_TEMP": "0"})
@@ -66,7 +71,6 @@ class AgentsTest(unittest.TestCase):
 
     def tearDown(self):
         self.env.stop()
-        self.tmp.cleanup()
 
     def transcript(self, cwd, records, mtime=None, sid=None, config=None):
         sid = sid or str(uuid.uuid4())
@@ -274,6 +278,256 @@ class AgentsTest(unittest.TestCase):
             self.assertEqual(MultiReader(codex=object()).others, [])
         with mock.patch.dict(os.environ, {"SCX_SOURCES": ""}):
             self.assertEqual(agents_module.enabled_sources(), ("codex",))
+
+    def qoder_db(self):
+        path = self.root / "qoder.sqlite"
+        os.environ["SCX_QODER_DB"] = str(path)
+        db = sqlite3.connect(path)
+        self.addCleanup(db.close)
+        db.executescript("""
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE chat_sessions (
+                session_id TEXT PRIMARY KEY, title TEXT, cwd TEXT,
+                created_at TIMESTAMP, updated_at TIMESTAMP,
+                archived INTEGER DEFAULT 0, archived_at TIMESTAMP, deleted_at TIMESTAMP
+            );
+            CREATE TABLE chat_session_messages (
+                session_id TEXT, message_id TEXT, turn_id TEXT, sequence INTEGER,
+                payload_json TEXT, status TEXT DEFAULT 'completed', updated_at INTEGER,
+                role TEXT, message_stream TEXT, turn_started_at INTEGER, has_visible_content INTEGER,
+                PRIMARY KEY (session_id, message_id)
+            );
+        """)
+        return db
+
+    def qoder_desktop(self, db, *, sid=None, archived=0, archived_at=None, deleted_at=None):
+        sid = sid or str(uuid.uuid4())
+        db.execute("INSERT INTO chat_sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                   (sid, "Desktop title", str(self.repo), ISO, ISO, archived, archived_at, deleted_at))
+        return sid
+
+    def qoder_message(self, db, sid, sequence, *, turn="turn", role="assistant", status="completed",
+                      payload=None, stream="thinking", visible=1):
+        db.execute("INSERT INTO chat_session_messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                   (sid, str(sequence), turn, sequence, json.dumps(payload or {"text": "Desktop reply"}),
+                    status, int(epoch(ISO) * 1000), role, stream, int(epoch(ISO) * 1000), visible))
+
+    def qoder_cli(self, sid, items):
+        projects = self.root / "qoder config" / "projects"
+        folder = projects / "workspace"
+        folder.mkdir(parents=True, exist_ok=True)
+        os.environ["SCX_QODER_DIRS"] = str(projects)
+        path = folder / (sid + ".jsonl")
+        with path.open("w", encoding="utf-8") as source:
+            for item in items:
+                source.write((item if isinstance(item, str) else json.dumps(item, ensure_ascii=False)) + "\n")
+        return path
+
+    def codex_project_with_unread(self):
+        (self.codex_home / ".codex-global-state.json").write_text(json.dumps({
+            "local-projects": {"p1": {"name": "Repo", "rootPaths": [str(self.repo)]}},
+            "electron-thread-read-state-v1": {
+                "version": 1,
+                "unreadByIdentity": {"account-a": {"local:machine-a": ["codex-session"]}},
+                "legacyMigration": {"identityKey": "account-a", "adoptedHostIds": {"local": "local:machine-a"}},
+            },
+        }))
+        with closing(sqlite3.connect(self.codex_home / "state_5.sqlite")) as db, db:
+            db.execute("CREATE TABLE threads(id TEXT, cwd TEXT, title TEXT, updated_at INTEGER, archived INTEGER)")
+            db.execute("INSERT INTO threads VALUES ('codex-session', ?, 'Codex session', ?, 0)",
+                       (str(self.repo), int(epoch(ISO))))
+        with closing(sqlite3.connect(self.codex_home / "thread_history_1.sqlite")) as db, db:
+            db.execute("CREATE TABLE thread_turns(thread_id TEXT,turn_id TEXT,status TEXT,started_at INTEGER,completed_at INTEGER,rollout_ordinal INTEGER)")
+            db.execute("INSERT INTO thread_turns VALUES ('codex-session', 'turn', 'completed', ?, ?, 1)",
+                       (int(epoch(ISO)), int(epoch(ISO))))
+
+    def test_qoder_desktop_and_cli_merge_respects_tombstones_and_native_metadata(self):
+        db = self.qoder_db()
+        overlap = self.qoder_desktop(db)
+        archived = self.qoder_desktop(db, archived=1)
+        archived_by_date = self.qoder_desktop(db, archived_at=ISO)
+        deleted = self.qoder_desktop(db, deleted_at=ISO)
+        desktop_states = {"completed": overlap}
+        for status in ("failed", "interrupted", "unknown"):
+            desktop_states[status] = self.qoder_desktop(db)
+        for status, sid in desktop_states.items():
+            self.qoder_message(db, sid, 1, status=status if status != "unknown" else "idle")
+        pending = self.qoder_desktop(db)
+        self.qoder_message(db, pending, 1)
+        self.qoder_message(db, pending, 2, turn="new-turn", role="user")
+        self.qoder_message(db, pending, 3, turn="voice-turn", stream="voice")
+        db.commit()
+        db.close()
+        cwd = str(self.repo / "pkg")
+        cli_only = str(uuid.uuid4())
+        for sid in (overlap, archived, archived_by_date, deleted, cli_only):
+            first = prompt(sid, cwd, "CLI prompt")
+            self.qoder_cli(sid, [first, answer(sid, cwd, "CLI reply", parentUuid=first["uuid"])])
+        reader = QoderReader()
+        rows = {row["id"]: row for row in reader.sessions(time.time())}
+        self.assertEqual(set(rows), {"qoder:" + sid for sid in (*desktop_states.values(), pending, cli_only)})
+        for status, sid in desktop_states.items():
+            self.assertEqual(rows["qoder:" + sid]["status"], status)
+        self.assertEqual(rows["qoder:" + pending]["status"], "unknown")
+        native, cli = rows["qoder:" + overlap], rows["qoder:" + cli_only]
+        self.assertEqual((native["title"], native["cwd"], native["completedAt"]), ("Desktop title", str(self.repo), epoch(ISO)))
+        self.assertEqual((cli["title"], cli["cwd"], cli["status"]), ("CLI prompt", cwd, "completed"))
+        self.assertIsNone(reader.resume("qoder:" + deleted))
+        for suffix in ("-wal", "-shm"):
+            self.assertFalse(Path(os.environ["SCX_QODER_DB"] + suffix).exists())
+
+    def test_qoder_desktop_returns_latest_visible_main_turn_text_with_truncation(self):
+        db = self.qoder_db()
+        sid = self.qoder_desktop(db)
+        self.qoder_message(db, sid, 1, turn="past", payload={"text": "Earlier turn"})
+        self.qoder_message(db, sid, 2, role="user")
+        self.qoder_message(db, sid, 3, role=None, payload={
+            "role": "assistant", "parts": [{"type": "thinking", "text": "hidden reasoning"},
+                                           {"type": "text", "text": "字" * 17000},
+                                           {"type": "tool", "text": "hidden tool output"}],
+        })
+        self.qoder_message(db, sid, 4, visible=0, payload={"text": "Hidden message"})
+        self.qoder_message(db, sid, 5, stream="voice", payload={"text": "Voice message"})
+        db.commit()
+        reader = QoderReader()
+        reader.sessions(time.time())
+        ident = "qoder:" + sid
+        self.assertEqual(reader.result(ident), {"text": "字" * 16000, "truncated": True})
+        self.qoder_message(db, sid, 6, turn="new-turn", role="user")
+        db.commit()
+        self.assertEqual(reader.result(ident)["text"], agents_module.QODER_NO_ANSWER)
+        db.execute("UPDATE chat_sessions SET deleted_at = ? WHERE session_id = ?", (ISO, sid))
+        db.commit()
+        with self.assertRaises(ValueError):
+            reader.result(ident)
+
+    def test_qoder_cli_uses_active_branch_for_status_title_and_result(self):
+        sid, cwd = str(uuid.uuid4()), str(self.repo)
+        first = prompt(sid, cwd, "First prompt")
+        reply = answer(sid, cwd, "Active reply", parentUuid=first["uuid"])
+        abandoned = prompt(sid, cwd, "Abandoned prompt")
+        failed = answer(sid, cwd, "API error", parentUuid=abandoned["uuid"], isApiErrorMessage=True)
+        interrupted = record("user", sid, cwd, "[Request interrupted by user]", parentUuid=reply["uuid"])
+        pending = record("user", sid, cwd, "Next turn", parentUuid=reply["uuid"])
+        sidechain = answer(sid, cwd, "Side chain", parentUuid=reply["uuid"], isSidechain=True)
+        reader = None
+        for leaf, status, expected in (
+            (reply, "completed", "Active reply"),
+            (failed, "failed", agents_module.QODER_NO_ANSWER),
+            (interrupted, "interrupted", "Active reply"),
+            (pending, "unknown", agents_module.QODER_NO_ANSWER),
+            (None, "unknown", agents_module.QODER_NO_ANSWER),
+        ):
+            with self.subTest(status=status, leaf=bool(leaf)):
+                marker = {"type": "active-leaf", "sessionId": sid, "leafUuid": leaf["uuid"] if leaf else None}
+                self.qoder_cli(sid, [first, reply, abandoned, failed, interrupted, pending, sidechain, marker])
+                reader = reader or QoderReader()
+                row, = reader.sessions(time.time())
+                self.assertEqual(row["status"], status)
+                if leaf is reply:
+                    self.assertEqual(row["title"], "First prompt")
+                self.assertEqual(reader.result(row["id"])["text"], expected)
+
+    def test_qoder_cli_reads_a_long_reply_with_a_total_byte_budget(self):
+        sid, cwd = str(uuid.uuid4()), str(self.repo)
+        first = prompt(sid, cwd, "First prompt")
+        reply = answer(sid, cwd, "x" * (agents_module.TAIL_BYTES + 50), parentUuid=first["uuid"])
+        marker = {"type": "active-leaf", "sessionId": sid, "leafUuid": reply["uuid"]}
+        path = self.qoder_cli(sid, [first, "x" * (agents_module.MAX_TRANSCRIPT_BYTES * 2), reply, marker])
+        reader = QoderReader()
+        read_sizes = []
+        open_file = Path.open
+
+        def measured_open(file, *args, **kwargs):
+            handle = open_file(file, *args, **kwargs)
+            if file == path:
+                read = handle.read
+
+                def measured_read(size=-1):
+                    self.assertGreaterEqual(size, 0)
+                    read_sizes.append(size)
+                    return read(size)
+
+                handle.read = measured_read
+            return handle
+
+        with mock.patch.object(Path, "open", measured_open):
+            row, = reader.sessions(time.time())
+            self.assertLessEqual(sum(read_sizes), agents_module.MAX_TRANSCRIPT_BYTES)
+            read_sizes.clear()
+            self.assertEqual(reader.result(row["id"]), {"text": "x" * 16000, "truncated": True})
+            self.assertLessEqual(sum(read_sizes), agents_module.MAX_TRANSCRIPT_BYTES)
+        self.assertEqual((row["status"], row["title"]), ("completed", "First prompt"))
+
+    def test_qoder_resume_requires_a_matching_cli_record_and_quotes_arguments(self):
+        db = self.qoder_db()
+        desktop_only = self.qoder_desktop(db)
+        overlap = self.qoder_desktop(db)
+        db.commit()
+        cwd = str(self.root / "it's $(not executed)")
+        path = self.qoder_cli(overlap, [prompt(overlap, cwd, "Resume me")])
+        wrong_id = self.qoder_desktop(db)
+        db.commit()
+        self.qoder_cli(wrong_id, [prompt(str(uuid.uuid4()), cwd, "Wrong ID")])
+        with mock.patch.dict(os.environ, {"SCX_SOURCES": "qoder"}):
+            reader = MultiReader()
+        service = Service(reader, Store(self.root / "personal"))
+        service.snapshot(force=True)
+        ident = "qoder:" + overlap
+        resume = reader.resume(ident)
+        self.assertTrue(resume["terminal"])
+        self.assertEqual(shlex.split(resume["command"]),
+                         ["qodercli", "--config-dir", str(path.parents[2].resolve()), "--cwd", cwd, "--resume", overlap])
+        self.assertFalse(service.action("open", {"id": ident})["dispatched"])
+        with self.assertRaisesRegex(ValueError, "没有可用的打开方式"):
+            service.action("open", {"id": "qoder:" + desktop_only})
+        self.assertIsNone(reader.resume("qoder:" + wrong_id))
+        self.assertIsNone(reader.resume(ident + "\n"))
+        self.assertIsNone(reader.resume(ident + "; touch file"))
+        path.unlink()
+        self.assertIsNone(reader.resume(ident))
+
+    def test_qoder_malformed_sources_leave_other_readers_available(self):
+        with self.assertRaises(Absent):
+            QoderReader().sessions(time.time())
+        db_path = self.root / "invalid.sqlite"
+        db_path.write_bytes(b"not SQLite")
+        os.environ["SCX_QODER_DB"] = str(db_path)
+        with self.assertRaises(Unavailable) as error:
+            QoderReader().sessions(time.time())
+        self.assertNotIsInstance(error.exception, Absent)
+        sid, cwd = str(uuid.uuid4()), str(self.repo)
+        malformed = {"type": ["user"], "sessionId": sid}
+        first = prompt(sid, cwd, "Working CLI")
+        path = self.qoder_cli(sid, ["{", "null", malformed, first, answer(sid, cwd, "OK", parentUuid=first["uuid"])])
+        good_root = os.environ["SCX_QODER_DIRS"]
+        os.environ["SCX_QODER_DIRS"] = os.pathsep.join([str(db_path), good_root])
+        reader = QoderReader()
+        self.assertEqual([row["id"] for row in reader.sessions(time.time())], ["qoder:" + sid])
+        self.assertEqual(reader.result("qoder:" + sid)["text"], "OK")
+        path.unlink()
+        os.environ["SCX_QODER_DIRS"] = str(db_path)
+        self.transcript(cwd, lambda s: [prompt(s, cwd, "Claude still works")])
+        self.codex_project_with_unread()
+        snap = self.reader(others=[QoderReader(), ClaudeReader([self.claude])]).snapshot()
+        self.assertEqual({s["id"]: s["ok"] for s in snap["source"]["sources"]},
+                         {"codex": True, "qoder": False, "claude": True})
+        self.assertEqual({s["agent"] for s in snap["sessions"]}, {"claude", "codex"})
+
+    def test_qoder_opt_in_joins_codex_projects_and_preserves_unread_known(self):
+        cwd = str(self.repo / "pkg")
+        self.codex_project_with_unread()
+        sid = str(uuid.uuid4())
+        self.qoder_cli(sid, [prompt(sid, cwd, "Qoder session")])
+        with mock.patch.dict(os.environ, {"SCX_SOURCES": "codex,qoder"}):
+            self.assertEqual(agents_module.enabled_sources(), ("codex", "qoder"))
+            reader = MultiReader(codex=CodexReader(self.codex_home))
+        snap = Service(reader, Store(self.root / "personal")).snapshot(force=True)
+        self.assertEqual([p["id"] for p in snap["projects"]], ["p1"])
+        self.assertIs(snap["projects"][0]["unreadKnown"], True)
+        self.assertEqual({(s["projectId"], s["agent"], s["unread"]) for s in snap["sessions"]},
+                         {("p1", "codex", True), ("p1", "qoder", False)})
+        self.assertEqual(snap["unreadBadge"], {"known": True, "count": 1})
 
     def test_opt_in_sources_enable_claude_cleanly(self):
         with mock.patch.dict(os.environ, {"SCX_SOURCES": "codex,claude"}):
