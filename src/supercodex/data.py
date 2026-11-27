@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import math
 import os
 import re
 import sqlite3
@@ -57,6 +58,17 @@ def readonly(path: Path):
         if wal.exists() and wal.stat().st_size:
             raise
         return _open(uri + "?immutable=1")
+
+
+def finite_timestamp(value):
+    if isinstance(value, (int, float)):
+        try:
+            stamp = float(value)
+            if math.isfinite(stamp):
+                return stamp
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return None
 
 
 def status_of(turn, updated_at, now):
@@ -178,7 +190,8 @@ class CodexReader:
                     if not project_id:
                         continue
                     turn = history.execute("SELECT turn_id,status,started_at,completed_at FROM thread_turns WHERE thread_id=? ORDER BY rollout_ordinal DESC LIMIT 1", (row["id"],)).fetchone()
-                    status = status_of(turn, row["updated_at"], now)
+                    updated = finite_timestamp(row["updated_at"]) or 0.0
+                    status = status_of(turn, updated, now)
                     unread = row["id"] in desktop_read["ids"]
                     turn_id = turn["turn_id"] if turn else None
                     sessions.append({
@@ -186,7 +199,7 @@ class CodexReader:
                         "title": display_title(row.get("name") or names.get(row['id']) or row["title"]),
                         "status": status, "nativeStatus": turn["status"] if turn else None,
                         "turnId": turn["turn_id"] if turn else None,
-                        "updatedAt": row["updated_at"],
+                        "updatedAt": updated,
                         "completedAt": turn["completed_at"] if turn else None,
                         "startedAt": turn["started_at"] if turn else None,
                         "unread": unread,
@@ -296,7 +309,7 @@ class Store:
             s["needsReview"] = s["status"] == "completed" and s["unreadKnown"] and s["unread"]
         for p in snapshot["projects"]:
             items = [s for s in snapshot["sessions"] if s["projectId"] == p["id"]]
-            p.update({"pinned": p["id"] in pinned, "sessionCount": len(items), "running": sum(s["status"] == "running" for s in items), "unread": sum(s["needsReview"] for s in items), "failed": sum(s["status"] == "failed" for s in items), "todoCount": sum(t["projectId"] == p["id"] and t["status"] != "done" for t in todos), "updatedAt": max((s["updatedAt"] for s in items), default=0)})
+            p.update({"pinned": p["id"] in pinned, "sessionCount": len(items), "running": sum(s["status"] == "running" for s in items), "unread": sum(s["needsReview"] for s in items), "failed": sum(s["status"] == "failed" for s in items), "todoCount": sum(t["projectId"] == p["id"] and t["status"] != "done" for t in todos), "updatedAt": max((s["updatedAt"] or 0 for s in items), default=0)})
             # Only Codex has a read state. Other agents' sessions neither count as
             # unread nor make the whole project's unread count unknown.
             p["unreadKnown"] = all(s["unreadKnown"] for s in items if s.get("agent", "codex") == "codex")

@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import os
 import re
 import shlex
@@ -27,7 +26,7 @@ from datetime import datetime
 from itertools import chain
 from pathlib import Path
 
-from .data import CodexReader, Unavailable, display_title, match_root
+from .data import CodexReader, Unavailable, display_title, finite_timestamp, match_root
 
 HEAD_BYTES = 256 * 1024
 TAIL_BYTES = 512 * 1024
@@ -379,10 +378,11 @@ QODER_LATEST = f"""
 
 
 def qoder_timestamp(value):
-    if isinstance(value, (int, float)) and math.isfinite(value):
+    stamp = finite_timestamp(value)
+    if stamp is not None:
         # Desktop message timestamps are millisecond epochs. Session timestamps
         # can also be ISO strings or SQLite's UTC timestamp strings.
-        return value / 1000 if abs(value) >= 100_000_000_000 else value
+        return stamp / 1000 if abs(stamp) >= 100_000_000_000 else stamp
     if isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?", value):
         value += "Z"
     try:
@@ -574,7 +574,7 @@ class QoderReader:
                 created = qoder_timestamp(row["created_at"])
                 rows[sid] = qoder_session(
                     sid, row["cwd"], row["title"], status, native, row["turn_id"],
-                    qoder_timestamp(row["updated_at"]) or created,
+                    qoder_timestamp(row["updated_at"]) or created or 0.0,
                     qoder_timestamp(row["turn_started_at"]) or created,
                     qoder_timestamp(row["message_updated_at"]),
                 )
@@ -829,7 +829,7 @@ class KimiReader:
             if kind in ("turn.prompt", "agent.turn.started"):
                 if turn_id != turn or started is None:
                     started = stamp
-                turn, ended, native = turn_id, None, None
+                turn, ended, native, answer = turn_id, None, None, ""
             elif kind in ("turn.ended", "agent.turn.ended") and (turn is None or turn_id == turn):
                 reason = event.get("reason") if kind == "turn.ended" else event.get("outcome")
                 if isinstance(reason, str):
@@ -902,7 +902,7 @@ DEVIN_SESSIONS = """
 DEVIN_NODE = """
     SELECT parent_node_id, created_at,
            json_extract(message, '$.role') AS role,
-           json_type(message, '$.metadata.is_user_input') = 'true' AS user_input,
+           json_type(message, '$.metadata.is_user_input') AS user_input,
            json_extract(message, '$.metadata.finish_reason') AS reason,
            json_extract(message, '$.metadata.created_at') AS message_time,
            COALESCE(json_array_length(message, '$.tool_calls'), 0) AS tool_calls,
@@ -953,6 +953,7 @@ class DevinReader:
         head = row["main_chain_id"]
         prompt = answer = ""
         latest = started = None
+        collecting_answer = True
         seen = set()
         while head is not None:
             if not isinstance(head, int) or head in seen:
@@ -964,20 +965,24 @@ class DevinReader:
             node = nodes[0]
             head = node["parent_node_id"]
             role, text = node["role"], node["text"] or ""
-            if role == "user" and node["user_input"] == 1:
-                if text:
+            if role == "user" and node["user_input"] != "false":
+                collecting_answer = False
+                if text and node["user_input"] == "true":
                     prompt = text
                 if started is None:
                     started = qoder_timestamp(node["message_time"]) or qoder_timestamp(node["created_at"])
                 if latest is None:
                     latest = node
             elif role == "assistant":
-                answer = answer or text
+                if collecting_answer:
+                    answer = answer or text
                 if latest is None:
                     latest = node
-            elif role is None and latest is None:
-                # A corrupt newer message could belong to a newer turn.
-                latest = node
+            elif role not in ("user", "system", "tool"):
+                # An unrecognized message may hide a newer turn boundary.
+                collecting_answer = False
+                if latest is None:
+                    latest = node
         return prompt, answer, latest, started
 
     def sessions(self, now):
@@ -1002,7 +1007,7 @@ class DevinReader:
                         ended = qoder_timestamp(latest["message_time"]) or qoder_timestamp(latest["created_at"])
                     title = row["title"]
                     created = qoder_timestamp(row["created_at"])
-                    updated = qoder_timestamp(row["last_activity_at"]) or created
+                    updated = qoder_timestamp(row["last_activity_at"]) or created or 0.0
                     rows.append(direct_session(
                         self.agent, row["id"], row["working_directory"],
                         title if isinstance(title, str) and title.strip() else prompt, status, native,
@@ -1097,7 +1102,8 @@ def folder_root(cwd, cache):
 def external_session(row, project_id, agent, label):
     return {
         "id": row["id"], "projectId": project_id, "title": row["title"], "status": row["status"],
-        "nativeStatus": row["nativeStatus"], "turnId": row["turnId"], "updatedAt": row["updatedAt"],
+        "nativeStatus": row["nativeStatus"], "turnId": row["turnId"],
+        "updatedAt": finite_timestamp(row["updatedAt"]) or 0.0,
         "completedAt": row["completedAt"], "startedAt": row["startedAt"],
         "unread": False, "unreadKnown": False, "readStateSource": "unavailable", "readRevision": None,
         "url": None, "agent": row.get("agent", agent), "agentLabel": row.get("agentLabel", label),

@@ -41,11 +41,18 @@ function loadApp(hash) {
     activeElement: null,
     body: { style: {} },
   };
-  const history = { calls: [], replaceState(...args) { this.calls.push(args); } };
+  const location = { hash };
+  const history = {
+    calls: [],
+    replaceState(...args) {
+      this.calls.push(args);
+      location.hash = args[2];
+    },
+  };
   const context = vm.createContext({
     document,
     window: { addEventListener() {}, PulseHost: { request: () => new Promise(() => {}) }, scrollTo() {} },
-    location: { hash },
+    location,
     history,
     PulseBrand: { update() {} },
     PulseControls: { destroy() {}, mount() {}, focusable: () => [], setError() {}, validate: () => true, replaceOptions() {} },
@@ -56,7 +63,7 @@ function loadApp(hash) {
     clearTimeout,
   });
   vm.runInContext(appSource(), context);
-  return { context, app, overlay, history };
+  return { context, app, overlay, history, location };
 }
 
 const unknownReadSnapshot = {
@@ -195,6 +202,7 @@ test('multi-agent overview tags non-Codex card rows and filters cleanly by sourc
   // Single-agent mode hides the source switcher completely.
   const singleSnapshot = {
     ...multiSnapshot,
+    source: { ...multiSnapshot.source, sources: [multiSnapshot.source.sources[0]] },
     sessions: [multiSnapshot.sessions[0]],
   };
   const singleHtml = vm.runInContext(
@@ -202,4 +210,152 @@ test('multi-agent overview tags non-Codex card rows and filters cleanly by sourc
     Object.assign(context, { singleSnapshot }),
   );
   assert.doesNotMatch(singleHtml, /agent-tabs/);
+});
+
+function mixedProjectSnapshot() {
+  const now = Math.floor(Date.now() / 1000);
+  const chat = (id, title, status, extra = {}) => ({
+    id, projectId: 'p1', title, status, updatedAt: now, agent: 'codex',
+    unreadKnown: true, needsReview: false, ...extra,
+  });
+  return {
+    ...unknownReadSnapshot,
+    source: {
+      ...unknownReadSnapshot.source,
+      readStateAvailable: true,
+      sources: [
+        { id: 'codex', label: 'Codex', ok: true, count: 3 },
+        { id: 'qoder', label: 'Qoder', ok: true, count: 1 },
+      ],
+    },
+    projects: [{
+      ...unknownReadSnapshot.projects[0],
+      unread: 1, failed: 1, running: 1, todoCount: 1, sessionCount: 4, updatedAt: now, unreadKnown: true,
+    }],
+    sessions: [
+      chat('c1', 'Codex unread', 'completed', { needsReview: true }),
+      chat('c2', 'Codex failed', 'failed'),
+      chat('c3', 'Codex running', 'running'),
+      chat('qoder:q1', 'Qoder completed', 'completed', {
+        agent: 'qoder', agentLabel: 'Qoder', updatedAt: now - 610, unreadKnown: false,
+      }),
+    ],
+    todos: [{ id: 't1', projectId: 'p1', sessionId: 'c1', title: 'Codex linked todo', status: 'todo' }],
+  };
+}
+
+function renderSnapshot(context, snapshot) {
+  context.snapshot = snapshot;
+  vm.runInContext('state.data = snapshot; render();', context);
+}
+
+test('Qoder cards and headline count only source-scoped activity within a mixed project', () => {
+  const { context, app, location } = loadApp('#overview?agent=qoder');
+  const snapshot = mixedProjectSnapshot();
+  // Sessions can identify sources even when metadata omits them.
+  snapshot.source.sources.pop();
+  renderSnapshot(context, snapshot);
+  assert.match(app.innerHTML, /data-agent="qoder"[^>]*aria-pressed="true"/);
+  assert.match(app.innerHTML, /class="headline">没有要你处理的事/);
+  assert.match(app.innerHTML, /class="project-card" data-state="quiet"/);
+  assert.match(app.innerHTML, /1 条会话 · 10 分钟前/);
+  assert.match(app.innerHTML, /Qoder completed/);
+  assert.doesNotMatch(app.innerHTML, /Codex (unread|failed|running|linked todo)|class="signal /);
+
+  const [qoder] = snapshot.sessions.slice(-1);
+  snapshot.sessions.push({ ...qoder, id: 'qoder:q2', title: 'Qoder running', status: 'running' });
+  renderSnapshot(context, snapshot);
+  assert.match(app.innerHTML, /class="headline">1 个会话正在运行/);
+  assert.match(app.innerHTML, /class="project-card" data-state="running"/);
+  assert.match(app.innerHTML, /class="signal running"[^>]*data-filter="running">1 运行中/);
+
+  snapshot.sessions.push({
+    ...qoder, id: 'qoder:q3', title: 'Qoder failed', status: 'failed', updatedAt: Date.now() / 1000,
+  });
+  renderSnapshot(context, snapshot);
+  assert.match(app.innerHTML, /class="headline">有 1 件事等你处理/);
+  assert.match(app.innerHTML, /class="signal failed"[^>]*data-filter="review">1 运行失败/);
+  vm.runInContext('route("overview", "p1", "review"); readRoute(); render();', context);
+  assert.equal(location.hash, '#overview?project=p1&filter=review&agent=qoder');
+  assert.match(app.innerHTML, /Qoder failed/);
+  assert.doesNotMatch(app.innerHTML, /Codex failed/);
+});
+
+test('project todo view keeps quick-added unlinked todos and matching linked todos under Qoder', () => {
+  const { context, app } = loadApp('#overview?project=p1&filter=todo&agent=qoder');
+  const snapshot = mixedProjectSnapshot();
+  renderSnapshot(context, snapshot);
+  assert.match(app.innerHTML, /id="quick-add"/);
+  assert.match(app.innerHTML, /没有待办/);
+  const todo = { projectId: 'p1', status: 'todo', createdAt: 1 };
+  snapshot.todos.push(
+    { ...todo, id: 't2', sessionId: null, title: 'Quick-added project todo' },
+    { ...todo, id: 't3', sessionId: '', title: 'Project todo with empty link' },
+    { ...todo, id: 't4', sessionId: 'qoder:q1', title: 'Qoder linked todo' },
+    { ...todo, id: 't5', sessionId: null, title: 'Done project todo', status: 'done' },
+  );
+  renderSnapshot(context, snapshot);
+  assert.match(app.innerHTML, /Quick-added project todo/);
+  assert.match(app.innerHTML, /Project todo with empty link/);
+  assert.match(app.innerHTML, /Qoder linked todo/);
+  assert.match(app.innerHTML, /已完成的待办 1/);
+  assert.doesNotMatch(app.innerHTML, /Codex linked todo/);
+
+  vm.runInContext('route("overview", null, "todo"); readRoute(); render();', context);
+  assert.match(app.innerHTML, /class="headline">有 3 件事等你处理/);
+  assert.match(app.innerHTML, /class="project-card" data-state="todo"/);
+  assert.match(app.innerHTML, /class="signal todo"[^>]*>3 待办/);
+});
+
+test('a non-Codex scope has a zero review count and a source-appropriate empty message', () => {
+  const snapshot = mixedProjectSnapshot();
+  snapshot.source.readStateAvailable = false;
+  snapshot.projects[0].unreadKnown = false;
+  const selected = loadApp('#overview?filter=review&agent=qoder');
+  renderSnapshot(selected.context, snapshot);
+  assert.match(selected.app.innerHTML, /没有待查看的结果/);
+  assert.doesNotMatch(selected.app.innerHTML, /未读状态暂不可用|无法读取桌面未读状态|>—<|未读未知/);
+
+  const pure = loadApp('#overview');
+  renderSnapshot(pure.context, {
+    ...snapshot,
+    source: { ...snapshot.source, sources: [snapshot.source.sources[1]] },
+    projects: [{ ...snapshot.projects[0], unread: 0, unreadKnown: true, failed: 0, running: 0, todoCount: 0, sessionCount: 1 }],
+    sessions: snapshot.sessions.filter((s) => s.agent === 'qoder'),
+    todos: [],
+  });
+  assert.match(pure.app.innerHTML, /class="headline">没有要你处理的事/);
+  assert.doesNotMatch(pure.app.innerHTML, /未读状态暂不可用|>—</);
+});
+
+test('a selected Qoder source survives an outage reported only in source metadata', () => {
+  const { context, app, history, location } = loadApp('#overview?agent=qoder');
+  const snapshot = mixedProjectSnapshot();
+  renderSnapshot(context, snapshot);
+  assert.match(app.innerHTML, /Qoder completed/);
+  renderSnapshot(context, {
+    ...snapshot,
+    source: {
+      ...snapshot.source,
+      sources: [snapshot.source.sources[0], { id: 'qoder', label: 'Qoder', ok: false }],
+    },
+    sessions: snapshot.sessions.filter((s) => s.agent === 'codex'),
+  });
+  assert.match(app.innerHTML, /data-agent="qoder"[^>]*aria-pressed="true"/);
+  assert.match(app.innerHTML, /这里还没有会话或待办/);
+  assert.doesNotMatch(app.innerHTML, /Codex (unread|failed|running|linked todo)/);
+  assert.equal(location.hash, '#overview?agent=qoder');
+  assert.equal(history.calls.length, 0);
+  renderSnapshot(context, snapshot);
+  assert.match(app.innerHTML, /Qoder completed/);
+});
+
+test('loading an invalid agent parameter normalizes both state and URL while preserving the project and filter', () => {
+  const { context, app, history, location } = loadApp('#overview?project=p1&filter=running&agent=nope');
+  renderSnapshot(context, mixedProjectSnapshot());
+  assert.equal(vm.runInContext('state.agent', context), 'all');
+  assert.deepEqual(history.calls, [[null, '', '#overview?project=p1&filter=running']]);
+  assert.match(app.innerHTML, /Codex running/);
+  vm.runInContext('state.agent = "nope"; route("overview");', context);
+  assert.equal(location.hash, '#overview');
 });

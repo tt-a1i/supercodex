@@ -65,7 +65,6 @@ const today = () => {
   return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
 };
 
-const activeTodos = () => state.data.todos.filter((t) => t.status !== "done");
 const recentFailure = (s) => s.status === "failed" && s.updatedAt > Date.now() / 1000 - 86400;
 const needsLook = (s) => s.needsReview || recentFailure(s);
 const urgentTodo = (t) => t.priority === "high" || (t.dueDate && t.dueDate <= today());
@@ -108,7 +107,7 @@ function availableAgents() {
   const d = state.data;
   if (!d) return [];
   if (!agentLists.has(d)) {
-    const seen = new Map();
+    const seen = new Map((d.source.sources || []).map(({ id, label }) => [id, label || id]));
     d.sessions.forEach((s) => {
       const id = s.agent || "codex";
       if (!seen.has(id)) seen.set(id, s.agentLabel || (id === "codex" ? "Codex" : id));
@@ -116,7 +115,7 @@ function availableAgents() {
     const list = [...seen.entries()].sort(([a, la], [b, lb]) =>
       a === "codex" ? -1 : b === "codex" ? 1 : la.localeCompare(lb),
     );
-    agentLists.set(d, list.length > 1 ? list : []);
+    agentLists.set(d, list);
   }
   return agentLists.get(d);
 }
@@ -130,7 +129,7 @@ function activeAgent() {
   return list.some(([id]) => id === state.agent) ? state.agent : "all";
 }
 
-// Which agent a chat belongs to; shown in detail rows when more than one agent has sessions.
+// Show the source in detail rows when multiple sources are available.
 function agentLabel(s) {
   return multiAgent() ? s.agentLabel || "Codex" : "";
 }
@@ -144,7 +143,7 @@ function cardAgentLabel(s) {
 
 function agentTabs() {
   const list = availableAgents();
-  if (!list.length) return "";
+  if (!multiAgent()) return "";
   const current = activeAgent();
   const options = [["all", "全部"], ...list];
   return `<div class="tabs agent-tabs" role="group" aria-label="按来源筛选">${options
@@ -260,16 +259,17 @@ async function refresh(initial = false, manual = false, force = false) {
   return inflight;
 }
 
-function overviewHash(projectId = state.project, filter = state.filter, agent = state.agent) {
+function overviewHash(projectId = state.project, filter = state.filter) {
   const params = new URLSearchParams();
+  const agent = activeAgent();
   if (projectId) params.set("project", projectId);
   if (filter && filter !== "all") params.set("filter", filter);
   if (agent && agent !== "all") params.set("agent", agent);
   return `#overview${params.size ? "?" + params : ""}`;
 }
 
-function route(view, projectId = null, filter = "all", agent = state.agent) {
-  const value = overviewHash(projectId, filter, agent);
+function route(view, projectId = null, filter = "all") {
+  const value = overviewHash(projectId, filter);
   if (location.hash === value) {
     readRoute();
     render();
@@ -393,8 +393,21 @@ function startButton(t) {
   return `<button class="secondary todo-start" data-action="start-todo" data-id="${esc(t.id)}" aria-label="开始处理 ${esc(t.title)}" title="${hint}">开始</button>`;
 }
 
-function listModel() {
+function sourceItems() {
   const d = state.data;
+  const agent = activeAgent();
+  if (agent === "all") return d;
+  const matchesAgent = (s) => (s.agent || "codex") === agent;
+  const sessions = d.sessions.filter(matchesAgent);
+  const sessionAgents = new Map(d.sessions.map((s) => [s.id, s.agent || "codex"]));
+  const todos = d.todos.filter((t) => {
+    const linkedAgent = sessionAgents.get(t.sessionId);
+    return !linkedAgent || linkedAgent === agent;
+  });
+  return { sessions, todos };
+}
+
+function listModel({ sessions: sourceSessions, todos: sourceTodos } = sourceItems()) {
   const inProject = (x) => !state.project || x.projectId === state.project;
   const q = state.query.toLowerCase();
   const matches = (text, projectId) => {
@@ -402,17 +415,10 @@ function listModel() {
     const roots = project(projectId)?.roots.join(" ") || "";
     return (text + " " + pname(projectId) + " " + roots).toLowerCase().includes(q);
   };
-  const agentFilter = activeAgent();
-  const matchesAgent = (s) => agentFilter === "all" || (s.agent || "codex") === agentFilter;
-  const sessions = d.sessions.filter(
-    (s) => inProject(s) && matchesAgent(s) && matches(s.title + " " + (s.agentLabel || ""), s.projectId),
+  const sessions = sourceSessions.filter(
+    (s) => inProject(s) && matches(s.title + " " + (s.agentLabel || ""), s.projectId),
   );
-  const todos = d.todos.filter((t) => {
-    if (!inProject(t) || !matches(t.title, t.projectId)) return false;
-    if (agentFilter === "all") return true;
-    const linked = t.sessionId ? session(t.sessionId) : null;
-    return Boolean(linked && matchesAgent(linked));
-  });
+  const todos = sourceTodos.filter((t) => inProject(t) && matches(t.title, t.projectId));
   const open = sortedTodos(todos.filter((t) => t.status !== "done"));
   const byTime = (a, b) => b.updatedAt - a.updatedAt;
   const look = sessions.filter(needsLook).sort(byTime);
@@ -440,10 +446,18 @@ function listModel() {
   };
 }
 
+function readStateAvailable() {
+  const agent = activeAgent();
+  const sources = availableAgents();
+  const includesCodex = agent === "codex" ||
+    (agent === "all" && (!sources.length || sources.some(([id]) => id === "codex")));
+  return !includesCodex || state.data.source.readStateAvailable !== false;
+}
+
 function emptyText(filter) {
   return {
     all: "这里还没有会话或待办",
-    review: state.data.source.readStateAvailable === false ? "无法读取桌面未读状态" : "没有待查看的结果",
+    review: readStateAvailable() ? "没有待查看的结果" : "无法读取桌面未读状态",
     running: "没有正在运行的会话",
     todo: "没有待办",
     done: "最近没有完成的会话",
@@ -452,7 +466,7 @@ function emptyText(filter) {
 
 function headlineText(urgent, running) {
   if (urgent) return `有 ${urgent} 件事等你处理`;
-  if (state.data.source.readStateAvailable === false)
+  if (!readStateAvailable())
     return running
       ? `${running} 个会话正在运行 · 未读状态暂不可用`
       : "未读状态暂不可用";
@@ -460,18 +474,18 @@ function headlineText(urgent, running) {
 }
 
 function inbox() {
-  const m = listModel();
+  const source = sourceItems();
+  const m = listModel(source);
   const f = state.filter;
   const items = m[f] || m.all;
-  const readStateAvailable = state.data.source.readStateAvailable !== false;
-  const globalReview = state.data.sessions.filter(needsLook).length;
-  const globalRunning = state.data.sessions.filter((s) => !needsLook(s) && s.status === "running").length;
-  const urgent = globalReview + activeTodos().length;
+  const review = source.sessions.filter(needsLook).length;
+  const running = source.sessions.filter((s) => !needsLook(s) && s.status === "running").length;
+  const urgent = review + source.todos.filter((t) => t.status !== "done").length;
   const headline = state.project
     ? ""
-    : `<h1 class="headline">${headlineText(urgent, globalRunning)}</h1>`;
+    : `<h1 class="headline">${headlineText(urgent, running)}</h1>`;
   const reviewCount =
-    !readStateAvailable && !m.review.length ? "—" : m.review.length;
+    !readStateAvailable() && !m.review.length ? "—" : m.review.length;
   const tabs = [
     ["all", "全部", m.all.length],
     ["review", "待查看", reviewCount, "unread"],
@@ -486,7 +500,7 @@ function inbox() {
         }`
       : "";
   const bar = controls(tabs, state.project ? "搜索这个项目的会话或待办" : "搜索项目、会话或待办", agentTabs());
-  if (!state.project) return `${headline}${bar}${projectBoard(items, f)}`;
+  if (!state.project) return `${headline}${bar}${projectBoard(items, f, source)}`;
   const quickAdd = `<form id="quick-add" class="quick-add" autocomplete="off">${icon("plus")}<input id="quick-add-input" name="title" maxlength="240" value="${esc(state.draftTodo)}" placeholder="输入待办，回车创建" aria-label="快速添加待办"><button class="primary" type="submit">添加</button></form>`;
   if (f === "all") {
     const rest = items.filter(([k, x]) => k === "s" && !needsLook(x) && x.status !== "running");
@@ -523,8 +537,7 @@ function inbox() {
   }${doneTodos}</div>`;
 }
 
-function projectSignals(p) {
-  const failed = recentFailedCount(p.id);
+function projectSignals(p, failed) {
   const unreadKnown = p.unreadKnown !== false;
   const signals = [
     [unreadKnown ? p.unread : 0, "unread", "新结果", "review"],
@@ -579,18 +592,17 @@ function detailRow([kind, item]) {
   return `<li class="card-row ${tone ? `is-${tone}` : ""}"><span class="status-dot ${esc(tone || "idle")}" role="img" aria-label="${esc(dotLabel)}" title="${esc(dotLabel)}"></span><button class="card-row-title" data-action="open" data-id="${esc(s.id)}" title="打开对话：${esc(sessionTitle(s))}">${esc(sessionTitle(s))}</button>${sessionTags(s)}${agent ? `<span class="row-agent">${esc(agent)}</span>` : ""}<span class="row-end"><time>${relative(s.updatedAt)}</time><button class="icon-btn row-add" data-action="new-todo" data-project="${esc(s.projectId)}" data-session="${esc(s.id)}" aria-label="关联待办：${esc(sessionTitle(s))}" title="关联待办">${icon("plus")}</button></span></li>`;
 }
 
-function projectCard(p, rows, more) {
-  const failed = recentFailedCount(p.id);
+function projectCard(p, rows, more, failed = recentFailedCount(p.id)) {
   const unknownRead = p.unreadKnown === false;
   const unread = unknownRead ? 0 : p.unread;
   const tone = unread ? "unread" : failed ? "failed" : p.running ? "running" : p.todoCount ? "todo" : unknownRead ? "unknown" : "quiet";
   const path = (p.roots[0] || "").replace(/^\/Users\/[^/]+\//, "~/");
-  return `<article class="project-card" data-state="${tone}" aria-label="${esc(p.name)}"><header class="card-head"><h2><button class="project-name" data-action="project-view" data-id="${esc(p.id)}" data-filter="${esc(state.filter)}" title="进入 ${esc(p.name)}">${esc(p.name)}</button></h2>${projectSignals(p)}${pinButton(p)}</header><span class="project-path" title="${esc(p.roots.join("\n"))}">${esc(path)}</span>${
+  return `<article class="project-card" data-state="${tone}" aria-label="${esc(p.name)}"><header class="card-head"><h2><button class="project-name" data-action="project-view" data-id="${esc(p.id)}" data-filter="${esc(state.filter)}" title="进入 ${esc(p.name)}">${esc(p.name)}</button></h2>${projectSignals(p, failed)}${pinButton(p)}</header><span class="project-path" title="${esc(p.roots.join("\n"))}">${esc(path)}</span>${
     rows.length ? `<ul class="card-rows">${rows.map(cardRow).join("")}</ul>` : '<p class="card-empty">暂无会话</p>'
   }<footer class="card-foot"><span>${more > 0 ? `还有 ${more} 条` : p.sessionCount ? `${p.sessionCount} 条会话 · ${relative(p.updatedAt)}` : "暂无动态"}</span><button class="icon-btn" data-action="new-todo" data-project="${esc(p.id)}" aria-label="为 ${esc(p.name)} 添加待办" title="添加待办">${icon("plus")}</button><button class="text-btn" data-action="project-view" data-id="${esc(p.id)}" data-filter="${esc(state.filter)}">全部${icon("arrow-right")}</button></footer></article>`;
 }
 
-function projectBoard(items, f) {
+function projectBoard(items, f, source) {
   const groups = new Map();
   items.forEach((entry) => {
     const id = entry[1].projectId;
@@ -599,7 +611,8 @@ function projectBoard(items, f) {
   });
   const q = state.query.toLowerCase();
   let projects = [...groups.keys()].map(project).filter(Boolean);
-  if (f === "all" && activeAgent() === "all")
+  const agent = activeAgent();
+  if (f === "all" && agent === "all")
     projects.push(
       ...sortedProjects().filter(
         (p) => !groups.has(p.id) && (!q || (p.name + " " + p.roots.join(" ")).toLowerCase().includes(q)),
@@ -610,9 +623,25 @@ function projectBoard(items, f) {
   return `<div class="project-grid">${projects
     .map((p) => {
       const list = groups.get(p.id) || [];
-      const busy = projectReviewCount(p) > 0 || p.running || p.todoCount || p.pinned || f !== "all";
+      let failed;
+      if (agent === "all") {
+        failed = recentFailedCount(p.id);
+      } else {
+        const sessions = source.sessions.filter((s) => s.projectId === p.id);
+        failed = sessions.filter((s) => !s.needsReview && recentFailure(s)).length;
+        p = {
+          ...p,
+          unread: sessions.filter((s) => s.needsReview).length,
+          unreadKnown: agent !== "codex" || sessions.every((s) => s.unreadKnown !== false),
+          running: sessions.filter((s) => s.status === "running").length,
+          todoCount: source.todos.filter((t) => t.projectId === p.id && t.status !== "done").length,
+          sessionCount: sessions.length,
+          updatedAt: sessions.reduce((latest, s) => Math.max(latest, s.updatedAt || 0), 0),
+        };
+      }
+      const busy = p.unread || failed || p.running || p.todoCount || p.pinned || f !== "all";
       const rows = list.slice(0, busy ? 3 : 1);
-      return projectCard(p, rows, list.length - rows.length);
+      return projectCard(p, rows, list.length - rows.length, failed);
     })
     .join("")}</div>`;
 }
@@ -625,7 +654,7 @@ function recoverRemovedProject() {
   if (!state.data || !state.project || project(state.project)) return false;
   state.project = null;
   state.draftTodo = "";
-  history.replaceState(null, "", overviewHash(null, state.filter, activeAgent()));
+  history.replaceState(null, "", overviewHash());
   return true;
 }
 
@@ -637,7 +666,11 @@ function render() {
     icons();
     return;
   }
-  recoverRemovedProject();
+  const agent = activeAgent();
+  const changedAgent = state.agent !== agent;
+  state.agent = agent;
+  if (!recoverRemovedProject() && changedAgent)
+    history.replaceState(null, "", overviewHash());
   const viewName = state.project ? pname(state.project) : "总览";
   const selectedProject = project(state.project);
   app.innerHTML = `<div class="shell">${navigation()}<main class="main" aria-label="${esc(viewName)}"><div class="content">${state.error ? `<div class="notice" role="alert">${esc(state.error)} · 当前展示上次同步结果</div>` : ""}<section class="board">${selectedProject ? projectMasthead(selectedProject) : ""}${inbox()}</section></div></main></div>`;
@@ -742,7 +775,7 @@ function settings() {
     .map((s) => `${s.label} (${s.count})`)
     .join(" · ");
   mountOverlay(
-    `<div class="overlay-backdrop" data-action="close"></div><section class="dialog" role="dialog" aria-modal="true" aria-labelledby="settings-title"><div class="dialog-head"><h2 id="settings-title" class="settings-title"><span class="brand-mark" aria-hidden="true"></span>连接与数据</h2><button class="icon-btn" data-action="close" aria-label="关闭设置">${icon("x")}</button></div><div class="settings-copy"><div class="source-line">${icon("shield-check")}<span>本机只读连接 · ${esc(activeSources || "Codex")}</span></div><p>${esc(state.data.source.scope)}</p><p>点击会话标题可直接回到原对话：Codex 唤起桌面应用，Claude Code 在终端恢复，其他工具复制恢复命令。个人待办与置顶独立保存在本机 SQLite。</p><ul>${state.data.source.limitations.map((l) => `<li>${esc(l)}</li>`).join("")}</ul><p>快捷键：按 / 搜索，按 N 新建待办，按 R 立即刷新。</p><button class="secondary" data-action="export">${icon("download")}<span>导出待办与项目清单</span></button></div></section>`,
+    `<div class="overlay-backdrop" data-action="close"></div><section class="dialog" role="dialog" aria-modal="true" aria-labelledby="settings-title"><div class="dialog-head"><h2 id="settings-title" class="settings-title"><span class="brand-mark" aria-hidden="true"></span>连接与数据</h2><button class="icon-btn" data-action="close" aria-label="关闭设置">${icon("x")}</button></div><div class="settings-copy"><div class="source-line">${icon("shield-check")}<span>本机只读连接 · ${esc(activeSources || "Codex")}</span></div><p>${esc(state.data.source.scope)}</p><p>点击会话标题可打开 Codex 桌面原对话。Claude Code、Kimi、Devin 和有匹配 CLI 记录的 Qoder 会话可在终端恢复。无法直接启动终端时，可复制恢复命令。个人待办与置顶独立保存在本机 SQLite。</p><ul>${state.data.source.limitations.map((l) => `<li>${esc(l)}</li>`).join("")}</ul><p>快捷键：按 / 搜索，按 N 新建待办，按 R 立即刷新。</p><button class="secondary" data-action="export">${icon("download")}<span>导出待办与项目清单</span></button></div></section>`,
   );
 }
 
@@ -768,14 +801,14 @@ async function actionClick(event) {
       case "filter": {
         state.filter = filter;
         resetListView();
-        history.replaceState(null, "", overviewHash(state.project, filter, activeAgent()));
+        history.replaceState(null, "", overviewHash());
         render();
         break;
       }
       case "agent": {
         state.agent = button.dataset.agent || "all";
         resetListView();
-        history.replaceState(null, "", overviewHash(state.project, state.filter, state.agent));
+        history.replaceState(null, "", overviewHash());
         render();
         break;
       }

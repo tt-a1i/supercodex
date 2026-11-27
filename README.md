@@ -25,10 +25,10 @@ A desktop plugin for Codex and Claude Code that tracks project activity, unread 
 ## 能做什么
 
 - **跨项目总览**：读取本机 Codex 已导入项目，以及已启用来源的会话工作目录，展示进行中会话、完成未读、待办和最近活动。
-- **多个 agent 汇在一起**：同一项目目录下的会话归到同一个项目；不在 Codex 项目里的目录按所在 git 仓库成组。每条会话标出来自哪个 agent。
+- **多个 agent 汇在一起**：同一项目目录下的会话归到同一个项目，其他目录按所在 Git 仓库归组。检测到多个来源时，可用来源切换器筛选会话、待办和项目统计。总览卡片给非 Codex 会话标注来源，项目详情给各来源的会话标注来源。当前来源保存在地址栏的 `agent` 参数中，例如 `#overview?agent=qoder`。
 - **真实未读**：跟随 Codex 桌面阅读状态；账号、主机或数据格式无法确认时显示未知，不用历史记录猜测。
-- **直接回到对话**：Codex 跳转桌面 App，Claude Code、Kimi、Devin 和有匹配 CLI 记录的 Qoder 会话可在终端恢复。行尾加号创建关联待办。
-- **项目与会话待办**：支持优先级、截止日期、状态、编辑、删除和 JSON 导出；数据独立保存在本机。
+- **直接回到对话**：Codex 跳转桌面 App，Claude Code、Kimi、Devin 和有匹配 CLI 记录的 Qoder 会话可在终端恢复。无法直接启动终端时，可复制恢复命令。行尾加号创建关联待办。
+- **项目与会话待办**：支持优先级、截止日期、状态、编辑、删除和 JSON 导出，数据独立保存在本机。仅关联项目的待办在各来源下均可见，来源筛选会隐藏已知关联到其他来源会话的待办。
 - **从待办开始工作**：在 macOS 上点击待办的「开始」。已关联 Codex 对话时打开原对话，并复制带 ID 的指令供粘贴。仅关联项目时在项目内打开新对话并预填指令。补充要求并发送后，Codex 通过插件将该待办标为进行中。
 - **紧凑的原生面板**：白底、中性灰、顶部导航、自适应多列卡片、统一搜索下拉与日历。卡片按未读蓝色、进行中青绿、待办淡橙色显示。
 
@@ -50,7 +50,7 @@ A desktop plugin for Codex and Claude Code that tracks project activity, unread 
 - `SCX_QODER_DB` 默认指向 `~/Library/Application Support/com.qoder.app.stable/main.sqlite`。`SCX_QODER_DIRS` 接受多个以 `:` 分隔的项目目录，默认是 `~/.qoder/projects`。测试时将这两个变量设为空字符串以禁用对应来源，或指向隔离的测试数据。
 - `SCX_KIMI_DIRS` 用 `:` 分隔多个 Kimi 会话目录。`SCX_DEVIN_DB` 替换 Devin 的会话数据库。测试时把这两个变量设为空字符串，或指向隔离的测试数据。
 - 新增 agent 只需在 `src/supercodex/agents.py` 的 `READER_FACTORIES` 注册一个实现统一 Reader 契约的读取器（`agent`、`label`、`limitation`、`sessions`、`result`、`resume`）；合并层无需改动。
-- 某个来源读不了只在设置里说明，不挡其他来源；全部读不了才报不可用。
+- 来源读取失败时，设置会显示原因。来源切换器保留当前选择，其他来源仍可查看。全部读取失败时，面板会报不可用。
 
 ## 从 GitHub 安装（Codex）
 

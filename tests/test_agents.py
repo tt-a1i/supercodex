@@ -628,6 +628,21 @@ class AgentsTest(unittest.TestCase):
         self.assertEqual(rows[unknown]["turnId"], 2)
         self.assertEqual(reader.result(completed), {"text": "latest answer", "truncated": False})
 
+    def test_kimi_new_turn_does_not_return_previous_answer(self):
+        for start in (kimi_prompt("New prompt", turn=2),
+                      {"type": "agent.turn.started", "turnId": 2}):
+            with self.subTest(start=start["type"]):
+                sid, _ = self.kimi_session([
+                    kimi_prompt("Old prompt"), kimi_answer("Old answer"),
+                    {"type": "turn.ended", "turnId": 1, "reason": "completed"},
+                    start,
+                ])
+                reader = KimiReader()
+                row = next(row for row in reader.sessions(STAMP) if row["id"] == sid)
+                self.assertEqual((row["turnId"], row["status"]), (2, "unknown"))
+                self.assertEqual(reader.result(sid), {"text": agents_module.QODER_NO_ANSWER,
+                                                      "truncated": False})
+
     def test_kimi_large_files_use_a_strict_byte_budget(self):
         cap = agents_module.MAX_TRANSCRIPT_BYTES
         sid, wire = self.kimi_session([
@@ -714,16 +729,32 @@ class AgentsTest(unittest.TestCase):
         self.devin_node(db, ongoing, 1, None, "assistant", "old answer", reason="stop")
         self.devin_node(db, ongoing, 3, 1, "user", "", user_input=True)
         expected[ongoing] = "unknown"
+        unmarked = self.devin_session(db, head=3)
+        self.devin_node(db, unmarked, 1, None, "assistant", "old answer", reason="stop")
+        self.devin_node(db, unmarked, 3, 1, "user", "new turn without an input marker")
+        expected[unmarked] = "unknown"
         corrupt = self.devin_session(db, head=3)
         self.devin_node(db, corrupt, 1, None, "assistant", "old answer", reason="stop")
         self.devin_node(db, corrupt, 3, 1, raw="{malformed")
         expected[corrupt] = "unknown"
+        for role in (123, "unrecognized", {"unexpected": True}):
+            sid = self.devin_session(db, head=3)
+            self.devin_node(db, sid, 1, None, "assistant", "old answer", reason="stop")
+            self.devin_node(db, sid, 3, 1, role)
+            expected[sid] = "unknown"
+        blank_reply = self.devin_session(db, head=3)
+        self.devin_node(db, blank_reply, 1, None, "assistant", "old answer", reason="stop")
+        self.devin_node(db, blank_reply, 2, 1, "user", "new turn", user_input=True)
+        self.devin_node(db, blank_reply, 3, 2, "assistant")
+        expected[blank_reply] = "unknown"
         db.commit()
         reader = DevinReader()
         rows = {row["id"]: row for row in reader.sessions(STAMP + 86400)}
         self.assertEqual({sid: row["status"] for sid, row in rows.items()}, expected)
         self.assertTrue(all(row["completedAt"] is None for row in rows.values()))
-        self.assertEqual(reader.result(sid)["text"], agents_module.QODER_NO_ANSWER)
+        for sid in expected:
+            with self.subTest(sid=sid):
+                self.assertEqual(reader.result(sid)["text"], agents_module.QODER_NO_ANSWER)
 
     def test_devin_bounds_result_and_reads_wal_without_creating_sidecars(self):
         db = self.devin_db()
@@ -809,6 +840,41 @@ class AgentsTest(unittest.TestCase):
         self.assertEqual({(s["projectId"], s["agent"], s["unread"]) for s in state["sessions"]},
                          {("p1", "codex", True), ("p1", "kimi", False), ("p1", "devin", False)})
         self.assertEqual(state["unreadBadge"], {"known": True, "count": 1})
+
+    def test_invalid_external_timestamps_preserve_sources_and_codex_project_activity(self):
+        self.codex_project_with_unread()
+        qoder_db = self.qoder_db()
+        qoder_sid = self.qoder_desktop(qoder_db)
+        qoder_db.execute("UPDATE chat_sessions SET created_at = NULL, updated_at = 'invalid'")
+        qoder_db.commit()
+        devin_db = self.devin_db()
+        devin_sid = self.devin_session(devin_db, head=None)
+        devin_db.execute("UPDATE sessions SET created_at = 'invalid', last_activity_at = NULL")
+        devin_db.commit()
+        huge = 10**400
+        self.assertIsNone(agents_module.qoder_timestamp(huge))
+        kimi_sid, wire = self.kimi_session([{**kimi_prompt("Kimi prompt"), "time": huge}],
+                                           createdAt=huge, updatedAt=huge)
+        os.utime(wire, (STAMP - 20, STAMP - 20))
+
+        readers = [QoderReader(), KimiReader(), DevinReader()]
+        expected = {"qoder:" + qoder_sid: 0.0, kimi_sid: STAMP - 20, devin_sid: 0.0}
+        for reader in readers:
+            with self.subTest(agent=reader.agent):
+                row, = reader.sessions(STAMP)
+                self.assertEqual(row["updatedAt"], expected[row["id"]])
+
+        store = Store(self.root / "personal")
+        state = Service(self.reader(others=readers), store).snapshot(force=True)
+        self.assertEqual({s["id"]: s["updatedAt"] for s in state["sessions"]},
+                         {"codex-session": STAMP, **expected})
+        self.assertEqual({s["projectId"] for s in state["sessions"]}, {"p1"})
+        self.assertTrue(all(source["ok"] for source in state["source"]["sources"]))
+        self.assertEqual(state["projects"][0]["updatedAt"], STAMP)
+
+        # A snapshot producer that still passes null must not break enrichment.
+        next(s for s in state["sessions"] if s["id"] == devin_sid)["updatedAt"] = None
+        self.assertEqual(store.enrich(state)["projects"][0]["updatedAt"], STAMP)
 
     def test_opt_in_sources_enable_claude_cleanly(self):
         with mock.patch.dict(os.environ, {"SCX_SOURCES": "codex,claude"}):
