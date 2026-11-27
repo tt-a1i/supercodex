@@ -144,3 +144,62 @@ test('a removed project route falls back to overview and drops the stale project
   header = app.innerHTML.match(/<button class="primary" data-action="new-todo"[^>]*>/)[0];
   assert.match(header, /data-project="p1"/);
 });
+
+test('multi-agent overview tags non-Codex card rows and filters cleanly by source', () => {
+  const { context } = loadApp('#overview');
+  const multiSnapshot = {
+    source: {
+      readStateAvailable: true,
+      canStartTodoInCodex: false,
+      updatedAt: 1700000000,
+      scope: '',
+      sources: [
+        { id: 'codex', label: 'Codex', ok: true, count: 1 },
+        { id: 'qoder', label: 'Qoder', ok: true, count: 1 },
+      ],
+      limitations: [],
+    },
+    unreadBadge: { known: true, count: 0 },
+    projects: [
+      { id: 'p1', name: 'CodexApp', roots: ['/work/c'], pinned: false, unread: 0, unreadKnown: true, running: 0, todoCount: 0, sessionCount: 1, updatedAt: 200 },
+      { id: 'p2', name: 'QoderApp', roots: ['/work/q'], pinned: false, unread: 0, unreadKnown: true, running: 0, todoCount: 0, sessionCount: 1, updatedAt: 100 },
+    ],
+    sessions: [
+      { id: 'c1', projectId: 'p1', title: 'Codex chat', status: 'completed', updatedAt: 200, needsReview: false, agent: 'codex', agentLabel: 'Codex' },
+      { id: 'qoder:q1', projectId: 'p2', title: 'Qoder chat', status: 'completed', updatedAt: 100, needsReview: false, agent: 'qoder', agentLabel: 'Qoder' },
+    ],
+    todos: [],
+  };
+  Object.assign(context, { multiSnapshot });
+
+  const allHtml = vm.runInContext(
+    '(() => { state.data = multiSnapshot; state.project = null; state.filter = "all"; state.agent = "all"; return inbox(); })()',
+    context,
+  );
+  assert.match(allHtml, /class="tabs agent-tabs"/);
+  assert.match(allHtml, /data-action="agent" data-agent="codex"/);
+  assert.match(allHtml, /data-action="agent" data-agent="qoder"/);
+  // Option B: Qoder card row gets a subtle tag; Codex card row stays untagged.
+  const codexRow = vm.runInContext('cardRow(["s", multiSnapshot.sessions[0]])', context);
+  const qoderRow = vm.runInContext('cardRow(["s", multiSnapshot.sessions[1]])', context);
+  assert.doesNotMatch(codexRow, /row-agent/);
+  assert.match(qoderRow, /<span class="row-agent">Qoder<\/span>/);
+
+  const qoderOnlyHtml = vm.runInContext(
+    '(() => { state.agent = "qoder"; return inbox(); })()',
+    context,
+  );
+  assert.match(qoderOnlyHtml, /QoderApp/);
+  assert.doesNotMatch(qoderOnlyHtml, /CodexApp/);
+
+  // Single-agent mode hides the source switcher completely.
+  const singleSnapshot = {
+    ...multiSnapshot,
+    sessions: [multiSnapshot.sessions[0]],
+  };
+  const singleHtml = vm.runInContext(
+    '(() => { state.data = singleSnapshot; state.agent = "all"; return inbox(); })()',
+    Object.assign(context, { singleSnapshot }),
+  );
+  assert.doesNotMatch(singleHtml, /agent-tabs/);
+});

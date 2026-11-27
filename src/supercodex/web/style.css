@@ -270,6 +270,8 @@ time,
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
+  max-width: 100%;
 }
 .search {
   position: relative;
@@ -722,7 +724,11 @@ time,
 }
 .row-agent {
   flex-shrink: 0;
-  font-size: var(--fs-meta);
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface-active);
+  font-size: 11px;
+  line-height: 1.4;
   color: var(--muted);
 }
 

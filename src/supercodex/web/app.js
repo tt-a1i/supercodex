@@ -6,6 +6,7 @@ const state = {
   token: "",
   view: "overview",
   filter: "all",
+  agent: "all",
   project: null,
   query: "",
   draftTodo: "",
@@ -102,21 +103,56 @@ function statusState(s) {
   return s.needsReview ? "unread" : s.status || "unknown";
 }
 
-const agentCounts = new WeakMap();
-function multiAgent() {
+const agentLists = new WeakMap();
+function availableAgents() {
   const d = state.data;
-  if (!d) return false;
-  if (!agentCounts.has(d))
-    agentCounts.set(
-      d,
-      new Set(d.sessions.map((s) => s.agent || "codex")).size,
+  if (!d) return [];
+  if (!agentLists.has(d)) {
+    const seen = new Map();
+    d.sessions.forEach((s) => {
+      const id = s.agent || "codex";
+      if (!seen.has(id)) seen.set(id, s.agentLabel || (id === "codex" ? "Codex" : id));
+    });
+    const list = [...seen.entries()].sort(([a, la], [b, lb]) =>
+      a === "codex" ? -1 : b === "codex" ? 1 : la.localeCompare(lb),
     );
-  return agentCounts.get(d) > 1;
+    agentLists.set(d, list.length > 1 ? list : []);
+  }
+  return agentLists.get(d);
 }
 
-// Which agent a chat belongs to; shown only when more than one agent has sessions.
+function multiAgent() {
+  return availableAgents().length > 1;
+}
+
+function activeAgent() {
+  const list = availableAgents();
+  return list.some(([id]) => id === state.agent) ? state.agent : "all";
+}
+
+// Which agent a chat belongs to; shown in detail rows when more than one agent has sessions.
 function agentLabel(s) {
   return multiAgent() ? s.agentLabel || "Codex" : "";
+}
+
+// On overview cards, keep Codex clean and tag only non-Codex sources (e.g. Qoder).
+function cardAgentLabel(s) {
+  if (!multiAgent()) return "";
+  const id = s.agent || "codex";
+  return id === "codex" ? "" : s.agentLabel || id;
+}
+
+function agentTabs() {
+  const list = availableAgents();
+  if (!list.length) return "";
+  const current = activeAgent();
+  const options = [["all", "全部"], ...list];
+  return `<div class="tabs agent-tabs" role="group" aria-label="按来源筛选">${options
+    .map(
+      ([id, label]) =>
+        `<button data-action="agent" data-agent="${esc(id)}" class="${current === id ? "active" : ""}" aria-pressed="${current === id}">${esc(label)}</button>`,
+    )
+    .join("")}</div>`;
 }
 
 async function copyText(text) {
@@ -224,11 +260,16 @@ async function refresh(initial = false, manual = false, force = false) {
   return inflight;
 }
 
-function route(view, projectId = null, filter = "all") {
+function overviewHash(projectId = state.project, filter = state.filter, agent = state.agent) {
   const params = new URLSearchParams();
   if (projectId) params.set("project", projectId);
-  if (filter !== "all") params.set("filter", filter);
-  const value = `#${view}${params.size ? "?" + params : ""}`;
+  if (filter && filter !== "all") params.set("filter", filter);
+  if (agent && agent !== "all") params.set("agent", agent);
+  return `#overview${params.size ? "?" + params : ""}`;
+}
+
+function route(view, projectId = null, filter = "all", agent = state.agent) {
+  const value = overviewHash(projectId, filter, agent);
   if (location.hash === value) {
     readRoute();
     render();
@@ -247,6 +288,7 @@ function readRoute() {
   state.project = nextProject;
   const filter = q.get("filter") || legacyFilters[view] || "all";
   state.filter = listFilters.includes(filter) ? filter : "all";
+  state.agent = q.get("agent") || "all";
   state.query = "";
   resetListView();
   closeOverlay();
@@ -266,7 +308,7 @@ function rememberFocus() {
   if (el.id) return { id: el.id, start, end };
   if (!el.dataset?.action) return null;
   const selector = { action: el.dataset.action };
-  ["filter", "id", "project", "session"].forEach((key) => {
+  ["filter", "agent", "id", "project", "session"].forEach((key) => {
     if (el.dataset[key] !== undefined) selector[key] = el.dataset[key];
   });
   if (el.getAttribute("href")) selector.href = el.getAttribute("href");
@@ -360,8 +402,17 @@ function listModel() {
     const roots = project(projectId)?.roots.join(" ") || "";
     return (text + " " + pname(projectId) + " " + roots).toLowerCase().includes(q);
   };
-  const sessions = d.sessions.filter((s) => inProject(s) && matches(s.title + " " + (s.agentLabel || ""), s.projectId));
-  const todos = d.todos.filter((t) => inProject(t) && matches(t.title, t.projectId));
+  const agentFilter = activeAgent();
+  const matchesAgent = (s) => agentFilter === "all" || (s.agent || "codex") === agentFilter;
+  const sessions = d.sessions.filter(
+    (s) => inProject(s) && matchesAgent(s) && matches(s.title + " " + (s.agentLabel || ""), s.projectId),
+  );
+  const todos = d.todos.filter((t) => {
+    if (!inProject(t) || !matches(t.title, t.projectId)) return false;
+    if (agentFilter === "all") return true;
+    const linked = t.sessionId ? session(t.sessionId) : null;
+    return Boolean(linked && matchesAgent(linked));
+  });
   const open = sortedTodos(todos.filter((t) => t.status !== "done"));
   const byTime = (a, b) => b.updatedAt - a.updatedAt;
   const look = sessions.filter(needsLook).sort(byTime);
@@ -434,7 +485,7 @@ function inbox() {
           state.showDone ? `<ul class="card-rows">${m.doneTodos.slice(0, 30).map(detailRow).join("")}</ul>` : ""
         }`
       : "";
-  const bar = controls(tabs, state.project ? "搜索这个项目的会话或待办" : "搜索项目、会话或待办");
+  const bar = controls(tabs, state.project ? "搜索这个项目的会话或待办" : "搜索项目、会话或待办", agentTabs());
   if (!state.project) return `${headline}${bar}${projectBoard(items, f)}`;
   const quickAdd = `<form id="quick-add" class="quick-add" autocomplete="off">${icon("plus")}<input id="quick-add-input" name="title" maxlength="240" value="${esc(state.draftTodo)}" placeholder="输入待办，回车创建" aria-label="快速添加待办"><button class="primary" type="submit">添加</button></form>`;
   if (f === "all") {
@@ -505,7 +556,8 @@ function cardRow([kind, item]) {
   const s = item;
   const tone = s.needsReview ? "unread" : recentFailure(s) ? "failed" : s.status === "running" ? "running" : "";
   const dotLabel = s.needsReview ? "新结果" : labels[s.status] || "状态未知";
-  return `<li class="card-row ${tone ? `is-${tone}` : ""}"><span class="status-dot ${esc(tone || "idle")}" role="img" aria-label="${esc(dotLabel)}" title="${esc(dotLabel)}"></span><button class="card-row-title" data-action="open" data-id="${esc(s.id)}" title="打开对话：${esc(sessionTitle(s))}">${esc(sessionTitle(s))}</button>${tone ? sessionTags(s) : ""}<span class="row-end"><time>${relative(s.updatedAt)}</time><button class="icon-btn row-add" data-action="new-todo" data-project="${esc(s.projectId)}" data-session="${esc(s.id)}" aria-label="关联待办：${esc(sessionTitle(s))}" title="关联待办">${icon("plus")}</button></span></li>`;
+  const agent = cardAgentLabel(s);
+  return `<li class="card-row ${tone ? `is-${tone}` : ""}"><span class="status-dot ${esc(tone || "idle")}" role="img" aria-label="${esc(dotLabel)}" title="${esc(dotLabel)}"></span><button class="card-row-title" data-action="open" data-id="${esc(s.id)}" title="打开对话：${esc(sessionTitle(s))}">${esc(sessionTitle(s))}</button>${tone ? sessionTags(s) : ""}${agent ? `<span class="row-agent">${esc(agent)}</span>` : ""}<span class="row-end"><time>${relative(s.updatedAt)}</time><button class="icon-btn row-add" data-action="new-todo" data-project="${esc(s.projectId)}" data-session="${esc(s.id)}" aria-label="关联待办：${esc(sessionTitle(s))}" title="关联待办">${icon("plus")}</button></span></li>`;
 }
 
 function detailRow([kind, item]) {
@@ -547,7 +599,7 @@ function projectBoard(items, f) {
   });
   const q = state.query.toLowerCase();
   let projects = [...groups.keys()].map(project).filter(Boolean);
-  if (f === "all")
+  if (f === "all" && activeAgent() === "all")
     projects.push(
       ...sortedProjects().filter(
         (p) => !groups.has(p.id) && (!q || (p.name + " " + p.roots.join(" ")).toLowerCase().includes(q)),
@@ -573,9 +625,7 @@ function recoverRemovedProject() {
   if (!state.data || !state.project || project(state.project)) return false;
   state.project = null;
   state.draftTodo = "";
-  const params = new URLSearchParams();
-  if (state.filter !== "all") params.set("filter", state.filter);
-  history.replaceState(null, "", `#overview${params.size ? `?${params}` : ""}`);
+  history.replaceState(null, "", overviewHash(null, state.filter, activeAgent()));
   return true;
 }
 
@@ -718,10 +768,14 @@ async function actionClick(event) {
       case "filter": {
         state.filter = filter;
         resetListView();
-        const params = new URLSearchParams();
-        if (state.project) params.set("project", state.project);
-        if (filter !== "all") params.set("filter", filter);
-        history.replaceState(null, "", `#overview${params.size ? `?${params}` : ""}`);
+        history.replaceState(null, "", overviewHash(state.project, filter, activeAgent()));
+        render();
+        break;
+      }
+      case "agent": {
+        state.agent = button.dataset.agent || "all";
+        resetListView();
+        history.replaceState(null, "", overviewHash(state.project, state.filter, state.agent));
         render();
         break;
       }
