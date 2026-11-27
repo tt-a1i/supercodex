@@ -12,6 +12,7 @@ const state = {
   draftTodo: "",
   limit: 40,
   restLimit: 8,
+  doneLimit: 30,
   error: "",
   modal: null,
   showDone: false,
@@ -243,17 +244,16 @@ async function refresh(initial = false, manual = false, force = false) {
         state.token = boot.token;
         state.data = boot.data;
       } else {
-        state.data = await request("/api/snapshot");
+        state.data = await request(manual ? "/api/snapshot?refresh=1" : "/api/snapshot");
       }
       state.error = "";
-      render();
     } catch (e) {
       state.error = e.message;
-      render();
     } finally {
       state.busy = false;
       state.manualSync = false;
       inflight = null;
+      render();
     }
   })();
   return inflight;
@@ -297,6 +297,7 @@ function readRoute() {
 function resetListView() {
   state.limit = 40;
   state.restLimit = 8;
+  state.doneLimit = 30;
   state.showDone = false;
 }
 
@@ -337,12 +338,11 @@ function navigation() {
   const activeProject = project(state.project);
   const hasBadge =
     !state.error && d.unreadBadge?.known && d.unreadBadge.count > 0;
-  return `<header class="top-nav"><button class="brand-home" data-action="nav" data-view="overview" title="${hasBadge ? `${d.unreadBadge.count} 个未读会话` : "回到总览"}"><span class="nav-brand" aria-hidden="true"><span class="brand-mark"></span>${hasBadge ? '<span class="unread-indicator"></span>' : ""}</span><span class="brand-wordmark">SuperCodex</span></button><div class="header-actions"><span class="sync-label" title="最近同步时间">${relative(d.source.updatedAt)}同步</span><button class="icon-btn ${state.manualSync ? "spinning" : ""}" data-action="refresh" aria-label="刷新项目状态" title="刷新 (R)">${icon("refresh-cw")}</button><button class="icon-btn" data-action="settings" aria-label="连接与数据设置" title="连接与数据">${icon("sliders-horizontal")}</button><button class="primary" data-action="new-todo" aria-label="新建待办" title="新建待办 (N)" ${activeProject ? `data-project="${esc(state.project)}"` : ""}>${icon("plus")}<span>新建待办</span></button></div></header>`;
+  return `<header class="top-nav"><button class="brand-home" data-action="nav" data-view="overview" title="${hasBadge ? `${d.unreadBadge.count} 个未读会话` : "回到总览"}"><span class="nav-brand" aria-hidden="true"><span class="brand-mark"></span>${hasBadge ? '<span class="unread-indicator"></span>' : ""}</span><span class="brand-wordmark">SuperCodex</span></button><div class="header-actions"><span class="sync-label" title="最近同步时间">${relative(d.source.updatedAt)}同步</span><button class="icon-btn ${state.manualSync ? "spinning" : ""}" data-action="refresh" aria-label="刷新项目状态" title="刷新 (R)">${icon("refresh-cw")}</button><button class="icon-btn" data-action="settings" aria-label="连接与数据设置" title="连接与数据">${icon("sliders-horizontal")}</button><button class="primary" data-action="new-todo" aria-label="新建待办" title="新建待办 (N)" ${activeProject && !activeProject.unavailable ? `data-project="${esc(state.project)}"` : ""}>${icon("plus")}<span>新建待办</span></button></div></header>`;
 }
 
 function projectMasthead(p) {
-  const path = (p.roots[0] || "").replace(/^\/Users\/[^/]+\//, "~/");
-  return `<section class="project-masthead" aria-label="当前项目"><div class="project-masthead-main"><button class="back-btn" data-action="project-view" data-filter="${esc(state.filter)}" aria-label="返回总览">${icon("arrow-left")}<span>返回总览</span></button><div class="project-masthead-titles"><h1 title="${esc(p.name)}">${esc(p.name)}</h1><span class="project-masthead-path" title="${esc(p.roots.join("\n"))}">${esc(path)}</span></div><button class="icon-btn pin ${p.pinned ? "pinned" : ""}" data-action="pin" data-id="${esc(p.id)}" aria-label="${p.pinned ? "取消置顶" : "置顶"} ${esc(p.name)}" title="${p.pinned ? "取消置顶" : "置顶"}">${icon("pin")}</button></div></section>`;
+  return `<section class="project-masthead" aria-label="当前项目"><div class="project-masthead-main"><button class="back-btn" data-action="project-view" data-filter="${esc(state.filter)}" aria-label="返回总览">${icon("arrow-left")}<span>返回总览</span></button><div class="project-masthead-titles"><h1 title="${esc(p.name)}">${esc(p.name)}</h1>${projectPath(p, "project-masthead-path")}</div>${pinButton(p)}</div></section>`;
 }
 
 function searchBox(placeholder) {
@@ -493,15 +493,18 @@ function inbox() {
     ["todo", "待办", m.todo.length, "todo"],
     ["done", "最近完成", m.done.length],
   ];
+  const doneRemaining = m.doneTodos.length - state.doneLimit;
   const doneTodos =
     f === "todo" && m.doneTodos.length
       ? `<button class="list-more" data-action="toggle-done" aria-expanded="${state.showDone}"><span>已完成的待办 ${m.doneTodos.length}</span>${icon(state.showDone ? "chevron-up" : "chevron-down")}</button>${
-          state.showDone ? `<ul class="card-rows">${m.doneTodos.slice(0, 30).map(detailRow).join("")}</ul>` : ""
+          state.showDone ? `<ul class="card-rows">${m.doneTodos.slice(0, state.doneLimit).map(detailRow).join("")}</ul>${
+            doneRemaining > 0 ? `<button class="list-more" data-action="more-done"><span>再显示 ${Math.min(40, doneRemaining)} 条</span>${icon("chevron-down")}</button>` : ""
+          }` : ""
         }`
       : "";
   const bar = controls(tabs, state.project ? "搜索这个项目的会话或待办" : "搜索项目、会话或待办", agentTabs());
-  if (!state.project) return `${headline}${bar}${projectBoard(items, f, source)}`;
-  const quickAdd = `<form id="quick-add" class="quick-add" autocomplete="off">${icon("plus")}<input id="quick-add-input" name="title" maxlength="240" value="${esc(state.draftTodo)}" placeholder="输入待办，回车创建" aria-label="快速添加待办"><button class="primary" type="submit">添加</button></form>`;
+  if (!state.project) return `${headline}${bar}${projectBoard(items, f, source, m.doneTodos)}`;
+  const quickAdd = project(state.project)?.unavailable ? "" : `<form id="quick-add" class="quick-add" autocomplete="off">${icon("plus")}<input id="quick-add-input" name="title" maxlength="240" value="${esc(state.draftTodo)}" placeholder="输入待办，回车创建" aria-label="快速添加待办"><button class="primary" type="submit">添加</button></form>`;
   if (f === "all") {
     const rest = items.filter(([k, x]) => k === "s" && !needsLook(x) && x.status !== "running");
     const groupCard = ([title, target, list]) => {
@@ -558,6 +561,7 @@ function projectSignals(p, failed) {
 }
 
 function pinButton(p) {
+  if (p.unavailable) return "";
   return `<button class="icon-btn pin ${p.pinned ? "pinned" : ""}" data-action="pin" data-id="${esc(p.id)}" aria-label="${p.pinned ? "取消置顶" : "置顶"} ${esc(p.name)}" title="${p.pinned ? "取消置顶" : "置顶"}">${icon("pin")}</button>`;
 }
 
@@ -592,23 +596,33 @@ function detailRow([kind, item]) {
   return `<li class="card-row ${tone ? `is-${tone}` : ""}"><span class="status-dot ${esc(tone || "idle")}" role="img" aria-label="${esc(dotLabel)}" title="${esc(dotLabel)}"></span><button class="card-row-title" data-action="open" data-id="${esc(s.id)}" title="打开对话：${esc(sessionTitle(s))}">${esc(sessionTitle(s))}</button>${sessionTags(s)}${agent ? `<span class="row-agent">${esc(agent)}</span>` : ""}<span class="row-end"><time>${relative(s.updatedAt)}</time><button class="icon-btn row-add" data-action="new-todo" data-project="${esc(s.projectId)}" data-session="${esc(s.id)}" aria-label="关联待办：${esc(sessionTitle(s))}" title="关联待办">${icon("plus")}</button></span></li>`;
 }
 
+function projectPath(p, className) {
+  const path = (p.roots[0] || "").replace(/^\/Users\/[^/]+\//, "~/");
+  const label = p.unavailable && p.name !== "暂不可用的项目" ? "项目暂不可用" : path;
+  return label ? `<span class="${className}" title="${esc(p.roots.join("\n") || label)}">${esc(label)}</span>` : "";
+}
+
 function projectCard(p, rows, more, failed = recentFailedCount(p.id)) {
   const unknownRead = p.unreadKnown === false;
   const unread = unknownRead ? 0 : p.unread;
   const tone = unread ? "unread" : failed ? "failed" : p.running ? "running" : p.todoCount ? "todo" : unknownRead ? "unknown" : "quiet";
-  const path = (p.roots[0] || "").replace(/^\/Users\/[^/]+\//, "~/");
-  return `<article class="project-card" data-state="${tone}" aria-label="${esc(p.name)}"><header class="card-head"><h2><button class="project-name" data-action="project-view" data-id="${esc(p.id)}" data-filter="${esc(state.filter)}" title="进入 ${esc(p.name)}">${esc(p.name)}</button></h2>${projectSignals(p, failed)}${pinButton(p)}</header><span class="project-path" title="${esc(p.roots.join("\n"))}">${esc(path)}</span>${
-    rows.length ? `<ul class="card-rows">${rows.map(cardRow).join("")}</ul>` : '<p class="card-empty">暂无会话</p>'
-  }<footer class="card-foot"><span>${more > 0 ? `还有 ${more} 条` : p.sessionCount ? `${p.sessionCount} 条会话 · ${relative(p.updatedAt)}` : "暂无动态"}</span><button class="icon-btn" data-action="new-todo" data-project="${esc(p.id)}" aria-label="为 ${esc(p.name)} 添加待办" title="添加待办">${icon("plus")}</button><button class="text-btn" data-action="project-view" data-id="${esc(p.id)}" data-filter="${esc(state.filter)}">全部${icon("arrow-right")}</button></footer></article>`;
+  return `<article class="project-card" data-state="${tone}" aria-label="${esc(p.name)}"><header class="card-head"><h2><button class="project-name" data-action="project-view" data-id="${esc(p.id)}" data-filter="${esc(state.filter)}" title="进入 ${esc(p.name)}">${esc(p.name)}</button></h2>${projectSignals(p, failed)}${pinButton(p)}</header>${projectPath(p, "project-path")}${
+    rows.length ? `<ul class="card-rows">${rows.map(cardRow).join("")}</ul>` : `<p class="card-empty">${p.unavailable ? "暂无待处理的待办" : "暂无会话"}</p>`
+  }<footer class="card-foot"><span>${more > 0 ? `还有 ${more} 条` : p.sessionCount ? `${p.sessionCount} 条会话 · ${relative(p.updatedAt)}` : "暂无动态"}</span>${p.unavailable ? "" : `<button class="icon-btn" data-action="new-todo" data-project="${esc(p.id)}" aria-label="为 ${esc(p.name)} 添加待办" title="添加待办">${icon("plus")}</button>`}<button class="text-btn" data-action="project-view" data-id="${esc(p.id)}" data-filter="${esc(state.filter)}">全部${icon("arrow-right")}</button></footer></article>`;
 }
 
-function projectBoard(items, f, source) {
+function projectBoard(items, f, source, doneTodos) {
   const groups = new Map();
   items.forEach((entry) => {
     const id = entry[1].projectId;
     if (!groups.has(id)) groups.set(id, []);
     groups.get(id).push(entry);
   });
+  if (f === "todo") {
+    for (const id of new Set(doneTodos.map(([, todo]) => todo.projectId))) {
+      if (!groups.has(id) && project(id)?.unavailable) groups.set(id, []);
+    }
+  }
   const q = state.query.toLowerCase();
   let projects = [...groups.keys()].map(project).filter(Boolean);
   const agent = activeAgent();
@@ -673,7 +687,8 @@ function render() {
     history.replaceState(null, "", overviewHash());
   const viewName = state.project ? pname(state.project) : "总览";
   const selectedProject = project(state.project);
-  app.innerHTML = `<div class="shell">${navigation()}<main class="main" aria-label="${esc(viewName)}"><div class="content">${state.error ? `<div class="notice" role="alert">${esc(state.error)} · 当前展示上次同步结果</div>` : ""}<section class="board">${selectedProject ? projectMasthead(selectedProject) : ""}${inbox()}</section></div></main></div>`;
+  const notice = state.error ? `${state.error} · 当前展示上次同步结果` : state.data.source.error;
+  app.innerHTML = `<div class="shell">${navigation()}<main class="main" aria-label="${esc(viewName)}"><div class="content">${notice ? `<div class="notice" role="alert">${esc(notice)}</div>` : ""}<section class="board">${selectedProject ? projectMasthead(selectedProject) : ""}${inbox()}</section></div></main></div>`;
   icons();
   restoreFocus(focus);
 }
@@ -712,12 +727,13 @@ function mountOverlay(html) {
 function showTodo(id = null, projectId = null, sessionId = null) {
   const t = state.data.todos.find((v) => v.id === id);
   state.modal = "todo";
-  const selected = t?.projectId || projectId || state.project || "";
+  const candidate = projectId || state.project;
+  const selected = t?.projectId || (project(candidate)?.unavailable ? "" : candidate) || "";
   const selectedSession = t?.sessionId || sessionId || "";
-  const projects = sortedProjects().map((p) => ({
+  const projects = sortedProjects().filter((p) => !p.unavailable || p.id === t?.projectId).map((p) => ({
     value: p.id,
     text: p.name,
-    detail: (p.roots[0] || "").split("/").slice(-2).join("/"),
+    detail: p.unavailable ? "项目暂不可用" : (p.roots[0] || "").split("/").slice(-2).join("/"),
   }));
   if (t && !projects.some((p) => p.value === selected))
     projects.unshift({ value: selected, text: "项目已移除" });
@@ -764,7 +780,7 @@ function sessionOptions(projectId, selected = "") {
     .sort((a, b) => b.updatedAt - a.updatedAt)
     .map((s) => ({ value: s.id, text: s.title }));
   if (selected && !choices.some((s) => s.value === selected))
-    choices.unshift({ value: selected, text: "已归档的关联会话" });
+    choices.unshift({ value: selected, text: "暂不可用的关联会话" });
   return projectId ? [{ value: "", text: "不关联会话" }, ...choices] : choices;
 }
 
@@ -891,6 +907,10 @@ async function actionClick(event) {
         break;
       case "more":
         state.limit += 40;
+        render();
+        break;
+      case "more-done":
+        state.doneLimit += 40;
         render();
         break;
       case "more-rest":

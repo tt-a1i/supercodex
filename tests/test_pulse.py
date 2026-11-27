@@ -23,7 +23,7 @@ REPO = Path(__file__).resolve().parents[1]
 SOURCE = REPO / "src"
 sys.path.insert(0, str(SOURCE))
 from supercodex import __version__
-from supercodex.data import CodexReader, Store, desktop_unread_index, display_title, project_for, status_of
+from supercodex.data import CodexReader, Store, Unavailable, desktop_unread_index, display_title, project_for, status_of
 from supercodex.server import Service, start
 from supercodex.ui_resource import URI, MIME, resource
 
@@ -49,11 +49,11 @@ class PulseTest(unittest.TestCase):
             'legacyMigration': {'identityKey': 'account-a', 'adoptedHostIds': {'local': 'local:machine-a'}, 'unreadThreadIdsByHostId': {'local': ['s1']}, 'cleared': True},
         }
         (self.home / '.codex-global-state.json').write_text(json.dumps(state))
-        with sqlite3.connect(self.home / 'state_5.sqlite') as db:
+        with closing(sqlite3.connect(self.home / 'state_5.sqlite')) as db, db:
             db.executescript('CREATE TABLE threads(id TEXT, cwd TEXT, title TEXT, updated_at INTEGER, archived INTEGER, agent_path TEXT, project_id TEXT, source TEXT); CREATE TABLE thread_read_receipts(thread_id TEXT,first_unread_turn TEXT,last_published_turn TEXT,revision TEXT);')
             db.executemany('INSERT INTO threads VALUES(?,?,?,?,?,?,?,?)', [('s1','/work/app','Completed',self.now,0,None,None,'vscode'), ('s2','/work/app/child','Running',self.now,0,None,None,'vscode'), ('assigned','/work/app/child','Assigned',self.now,0,None,None,'vscode'), ('sub','/work/app','Subagent',self.now,0,'/root/sub',None,'vscode'), ('archived','/work/app','Archive',self.now,1,None,None,'vscode'), ('similar','/work/app2','Another path',self.now,0,None,None,'vscode')])
             db.execute('INSERT INTO thread_read_receipts VALUES(?,?,?,?)',('s1','t1','t1','rev1'))
-        with sqlite3.connect(self.home / 'thread_history_1.sqlite') as db:
+        with closing(sqlite3.connect(self.home / 'thread_history_1.sqlite')) as db, db:
             db.executescript('CREATE TABLE thread_turns(thread_id TEXT,turn_id TEXT,status TEXT,started_at INTEGER,completed_at INTEGER,rollout_ordinal INTEGER); CREATE TABLE thread_items(thread_id TEXT,turn_id TEXT,item_type TEXT,item_json TEXT,rollout_ordinal INTEGER);')
             db.executemany('INSERT INTO thread_turns VALUES(?,?,?,?,?,?)',[('s1','t1','completed',self.now-30,self.now,1),('s2','t2','inProgress',self.now,None,1)])
             db.execute('INSERT INTO thread_items VALUES(?,?,?,?,?)',('s1','t1','agentMessage',json.dumps({'text':'Final answer','phase':'final_answer'}),1))
@@ -113,9 +113,9 @@ class PulseTest(unittest.TestCase):
 
     def test_reads_wal_database_after_app_removed_its_sidecar_files(self):
         path = self.home / 'thread_history_1.sqlite'
-        with sqlite3.connect(path) as db:
+        with closing(sqlite3.connect(path)) as db, db:
             db.execute('PRAGMA journal_mode=WAL')
-        with sqlite3.connect(path) as db:
+        with closing(sqlite3.connect(path)) as db, db:
             db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
         for suffix in ('-wal', '-shm'):
             path.with_name(path.name + suffix).unlink(missing_ok=True)
@@ -146,9 +146,9 @@ class PulseTest(unittest.TestCase):
         self.service.action('acknowledge',{'id':'s1','turnId':s['turnId'],'readRevision':s['readRevision']})
         self.assertTrue(self.service.session('s1')['acknowledged'])
         self.assertTrue(self.service.session('s1')['needsReview'])
-        with sqlite3.connect(self.home/'thread_history_1.sqlite') as db:
+        with closing(sqlite3.connect(self.home/'thread_history_1.sqlite')) as db, db:
             db.execute('INSERT INTO thread_turns VALUES(?,?,?,?,?,?)',('s1','t-new','completed',self.now,self.now,2))
-        with sqlite3.connect(self.home/'state_5.sqlite') as db:
+        with closing(sqlite3.connect(self.home/'state_5.sqlite')) as db, db:
             db.execute('UPDATE thread_read_receipts SET revision=?,last_published_turn=?',('rev-new','t-new'))
         self.service.snapshot(force=True)
         self.assertFalse(self.service.session('s1')['acknowledged'])
@@ -163,7 +163,7 @@ class PulseTest(unittest.TestCase):
         # has read it. assigned has no SQLite receipt, but the app marks it new.
         state['electron-thread-read-state-v1']['unreadByIdentity']['account-a']['local:machine-a'] = ['assigned']
         path.write_text(json.dumps(state))
-        with sqlite3.connect(self.home / 'thread_history_1.sqlite') as db:
+        with closing(sqlite3.connect(self.home / 'thread_history_1.sqlite')) as db, db:
             db.execute('INSERT INTO thread_turns VALUES(?,?,?,?,?,?)', ('assigned', 't3', 'completed', self.now - 5, self.now, 1))
         snap = self.service.snapshot(force=True)
         sessions = {s['id']: s for s in snap['sessions']}
@@ -321,15 +321,30 @@ class PulseTest(unittest.TestCase):
         self.assertEqual(snap['unreadBadge'], {'known': False, 'count': None})
         self.assertFalse(has_unread(snap))
 
+    def test_entrypoint_badge_reads_only_codex_and_skips_the_store(self):
+        from supercodex.agents import MultiReader
+        from supercodex.mcp_server import EntrypointState
+
+        others = [Mock() for _ in range(4)]
+        personal = Mock(spec=Store)
+        service = Service(MultiReader(codex=self.reader, others=others), personal)
+        state = EntrypointState(service)
+        self.assertEqual(state.read(), (True, False))
+        (self.home / '.codex-global-state.json').unlink()
+        self.assertEqual(state.read(), (False, True))
+        self.assertEqual(personal.mock_calls, [])
+        for reader in others:
+            self.assertEqual(reader.mock_calls, [])
+
     def test_entrypoint_icons_notify_only_when_visible_badge_changes(self):
         from supercodex.branding import icon
         from supercodex.mcp_server import EntrypointState
         service = Mock()
-        service.snapshot.side_effect = [
-            {'unreadBadge': {'known': True, 'count': 0}},
-            {'unreadBadge': {'known': True, 'count': 2}},
-            {'unreadBadge': {'known': True, 'count': 1}},
-            {'unreadBadge': {'known': False, 'count': None}},
+        service.unread_badge.side_effect = [
+            {'known': True, 'count': 0},
+            {'known': True, 'count': 2},
+            {'known': True, 'count': 1},
+            {'known': False, 'count': None},
         ]
         state = EntrypointState(service)
         self.assertEqual(state.read(), (False, False))
@@ -380,7 +395,7 @@ class PulseTest(unittest.TestCase):
 
     def test_archived_session_does_not_prevent_completing_existing_todo(self):
         t=self.service.action('todo',{'title':'Follow up','projectId':'p1','sessionId':'s1'})
-        with sqlite3.connect(self.home/'state_5.sqlite') as db:
+        with closing(sqlite3.connect(self.home/'state_5.sqlite')) as db, db:
             db.execute('UPDATE threads SET archived=1 WHERE id=?',('s1',))
         self.service.snapshot(force=True)
         done=self.service.action('todo',{'id':t['id'],'status':'done'})
@@ -479,6 +494,63 @@ class PulseTest(unittest.TestCase):
         call(self.service,'dashboard_action',{'action':'delete-todo','values':{'id':t['id']}})
         self.assertEqual(call(self.service,'dashboard_snapshot',{})['todos'],[])
 
+    def test_mcp_lists_todos_without_reading_sources_and_edits_during_total_outage(self):
+        from supercodex.agents import MultiReader
+        from supercodex.mcp_server import call
+
+        active = self.service.action('todo', {'title': 'Offline edit', 'projectId': 'p1', 'sessionId': 's1'})
+        completed = self.service.action('todo', {'title': 'Finished', 'projectId': 'p2', 'status': 'done'})
+        # Old stores can have todos without saved project names.
+        with closing(self.store.connect()) as db, db:
+            db.execute('DELETE FROM project_names WHERE project_id = ?', ('p2',))
+
+        failing = Mock(agent='devin', label='Devin')
+        failing.sessions.side_effect = Unavailable('Fixture source unavailable')
+        absent = CodexReader(self.root / 'absent')
+        service = Service(MultiReader(codex=absent, others=[failing]), self.store)
+        args = {'projectId': 'p1', 'status': 'todo', 'id': active['id'], 'sessionId': 's1'}
+        self.assertEqual(call(service, 'list_todos', args), {'todos': [active]})
+        self.assertEqual(call(service, 'list_todos', {'status': 'done'}), {'todos': [completed]})
+        failing.sessions.assert_not_called()
+
+        snap = call(service, 'dashboard_snapshot', {})
+        self.assertEqual(snap['sessions'], [])
+        self.assertEqual(snap['unreadBadge'], {'known': False, 'count': None})
+        self.assertEqual(snap['source']['sources'], [
+            {'id': 'devin', 'label': 'Devin', 'ok': False, 'error': 'Fixture source unavailable'},
+        ])
+        projects = {p['id']: p for p in snap['projects']}
+        self.assertEqual(projects['p1'], {
+            'id': 'p1', 'name': 'Parent', 'roots': [], 'unavailable': True, 'pinned': False,
+            'sessionCount': 0, 'running': 0, 'unread': 0, 'failed': 0, 'todoCount': 1,
+            'updatedAt': 0, 'unreadKnown': True,
+        })
+        self.assertEqual(projects['p2']['name'], '暂不可用的项目')
+        self.assertEqual(projects['p2']['todoCount'], 0)
+        edited = call(service, 'save_todo', {'id': active['id'], 'title': 'Edited offline', 'status': 'done'})
+        self.assertEqual(edited['sessionId'], 's1')
+        edited_project = next(p for p in call(service, 'dashboard_snapshot', {})['projects'] if p['id'] == 'p1')
+        self.assertEqual(edited_project['todoCount'], 0)
+        with self.assertRaisesRegex(ValueError, '请选择已导入的项目'):
+            call(service, 'save_todo', {'title': 'New todo', 'projectId': 'p1'})
+        service.reader.codex = self.reader
+        recovered = call(service, 'dashboard_snapshot', {'refresh': True})
+        self.assertNotIn('unavailable', next(p for p in recovered['projects'] if p['id'] == 'p1'))
+
+    def test_mcp_dashboard_caches_reads_but_refresh_and_edits_read_fresh_sources(self):
+        from supercodex.mcp_server import call
+
+        with patch.object(self.reader, 'snapshot', wraps=self.reader.snapshot) as read:
+            call(self.service, 'dashboard_snapshot', {})
+            call(self.service, 'dashboard_snapshot', {})
+            self.assertEqual(read.call_count, 1)
+            call(self.service, 'dashboard_snapshot', {'refresh': True})
+            self.assertEqual(read.call_count, 2)
+            todo = call(self.service, 'save_todo', {'title': 'Cached dashboard', 'projectId': 'p1'})
+            self.assertEqual(read.call_count, 3)
+            self.assertEqual(call(self.service, 'dashboard_snapshot', {})['todos'], [todo])
+            self.assertEqual(read.call_count, 3)
+
     def test_launch_reuses_only_the_same_service_version(self):
         from supercodex import launch as launch_module
 
@@ -505,21 +577,21 @@ class PulseTest(unittest.TestCase):
         self.assertIn('0.0.1', str(caught.exception))
         self.assertIn(__version__, str(caught.exception))
 
-    def test_unread_watcher_survives_store_errors_and_keeps_polling(self):
+    def test_unread_watcher_survives_source_errors_and_keeps_polling(self):
         from supercodex.mcp_server import EntrypointState
         service = Mock()
-        service.snapshot.side_effect = [
-            {'unreadBadge': {'known': True, 'count': 1}},
+        service.unread_badge.side_effect = [
+            {'known': True, 'count': 1},
             sqlite3.OperationalError('database is locked'),
-            {'unreadBadge': {'known': True, 'count': 2}},
-            {'unreadBadge': {'known': True, 'count': 2}},
+            {'known': True, 'count': 2},
+            {'known': True, 'count': 2},
         ]
         state = EntrypointState(service)
         self.assertEqual(state.read(), (True, False))
         stop, send = Mock(), Mock()
         stop.wait.side_effect = [False, False, False, True]
         state.watch(stop, send)
-        self.assertEqual(service.snapshot.call_count, 4)
+        self.assertEqual(service.unread_badge.call_count, 4)
         self.assertEqual(send.call_count, 2)
         self.assertTrue(all(call.args[0]['method'] == 'notifications/tools/list_changed' for call in send.call_args_list))
 

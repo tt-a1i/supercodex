@@ -359,3 +359,59 @@ test('loading an invalid agent parameter normalizes both state and URL while pre
   vm.runInContext('state.agent = "nope"; route("overview");', context);
   assert.equal(location.hash, '#overview');
 });
+
+test('unavailable projects keep todos visible and retain the editable detail route', () => {
+  const snapshot = mixedProjectSnapshot();
+  snapshot.source.canStartTodoInCodex = true;
+  snapshot.source.sources[1].ok = false;
+  snapshot.sessions = [];
+  const unavailable = {
+    roots: [], unavailable: true, unread: 0, unreadKnown: true, running: 0, failed: 0, sessionCount: 0,
+  };
+  Object.assign(snapshot.projects[0], unavailable);
+  snapshot.projects.push({ ...snapshot.projects[0], id: 'p2', name: 'Archive', todoCount: 0 });
+  snapshot.todos.push({ id: 'finished', title: 'Past work', projectId: 'p2', status: 'done' });
+
+  const { context, app, history, location } = loadApp('#overview?filter=todo&agent=qoder');
+  renderSnapshot(context, snapshot);
+  assert.match(app.innerHTML, /有 1 件事等你处理/);
+  assert.match(app.innerHTML, /Codex linked todo/);
+  assert.match(app.innerHTML, /data-id="p2" data-filter="todo"/);
+  assert.match(app.innerHTML, /项目暂不可用/);
+  assert.doesNotMatch(app.innerHTML, /data-action="pin"|data-action="open"|\/work\/app/);
+
+  vm.runInContext('route("overview", "p1", "todo"); readRoute(); render();', context);
+  assert.equal(location.hash, '#overview?project=p1&filter=todo&agent=qoder');
+  assert.equal(history.calls.length, 0);
+  assert.match(app.innerHTML, /data-action="edit-todo" data-id="t1"/);
+  assert.match(app.innerHTML, /data-action="toggle-todo" data-id="t1"/);
+  assert.doesNotMatch(app.innerHTML, /quick-add|data-action="start-todo"/);
+});
+
+test('completed todos show 30, expand by 40, and reset on filter change', async () => {
+  const { context, app } = loadApp('#overview?project=p1&filter=todo');
+  const snapshot = mixedProjectSnapshot();
+  snapshot.todos = Array.from({ length: 75 }, (_, i) => ({
+    id: `done-${i}`, title: `Done todo ${i}`, projectId: 'p1', status: 'done', updatedAt: i,
+  }));
+  renderSnapshot(context, snapshot);
+  const click = (action, filter) => {
+    context.button = { dataset: { action, filter } };
+    return vm.runInContext('actionClick({target: {closest: () => button}})', context);
+  };
+  const count = () => (app.innerHTML.match(/data-action="edit-todo" data-id="done-/g) || []).length;
+  assert.equal(count(), 0);
+  await click('toggle-done');
+  assert.equal(count(), 30);
+  assert.match(app.innerHTML, /再显示 40 条/);
+  await click('more-done');
+  assert.equal(count(), 70);
+  assert.match(app.innerHTML, /再显示 5 条/);
+  await click('more-done');
+  assert.equal(count(), 75);
+  assert.doesNotMatch(app.innerHTML, /data-action="more-done"/);
+  await click('filter', 'all');
+  await click('filter', 'todo');
+  await click('toggle-done');
+  assert.equal(count(), 30);
+});

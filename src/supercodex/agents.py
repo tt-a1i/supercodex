@@ -26,7 +26,7 @@ from datetime import datetime
 from itertools import chain
 from pathlib import Path
 
-from .data import CodexReader, Unavailable, display_title, finite_timestamp, match_root
+from .data import CodexReader, Unavailable, display_title, finite_timestamp, match_root, readonly_uri
 
 HEAD_BYTES = 256 * 1024
 TAIL_BYTES = 512 * 1024
@@ -538,20 +538,11 @@ class QoderReader:
         self.database = Path(database) if database else None
         self.projects = [Path(path) for path in dict.fromkeys(projects.split(os.pathsep)) if path]
         self.index = {}
+        self.cli_cache = {}
         self.lock = threading.Lock()
 
     def connect(self):
-        path = self.database.expanduser().resolve()
-        wal, shm = (path.with_name(path.name + suffix) for suffix in ("-wal", "-shm"))
-        try:
-            wal_size = wal.stat().st_size
-        except FileNotFoundError:
-            wal_size = 0
-        sidecars = wal.is_file() and shm.is_file()
-        if not sidecars and wal_size:
-            raise sqlite3.OperationalError("WAL has data but the shared-memory sidecar is missing")
-        options = "?mode=ro" if sidecars else "?mode=ro&immutable=1"
-        conn = sqlite3.connect(path.as_uri() + options, uri=True, timeout=2)
+        conn = sqlite3.connect(readonly_uri(self.database.expanduser()), uri=True, timeout=2)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -580,7 +571,7 @@ class QoderReader:
                 )
         return rows, hidden
 
-    def cli_sessions(self, root):
+    def cli_sessions(self, root, cache):
         for path in root.glob("*/*.jsonl"):
             sid = path.stem
             if not QODER_ID.fullmatch(sid):
@@ -589,27 +580,36 @@ class QoderReader:
                 file_stat = path.stat()
                 if not stat.S_ISREG(file_stat.st_mode):
                     continue
-                head, branch, title, complete = qoder_transcript(path, file_stat.st_size)
+                key = file_stat.st_size, file_stat.st_mtime_ns
+                cached = cache.get(path) or self.cli_cache.get(path)
+                row = cached[1] if cached and cached[0] == key else self.cli_row(path, sid, file_stat)
             except FileNotFoundError:
                 continue  # Qoder can remove or rename a transcript while we scan.
-            last = branch[0] if branch else None
-            metadata = [item for item in head if qoder_main(item)]
-            cwd = next((item["cwd"] for item in chain(branch, metadata) if qoder_cwd(item.get("cwd"))), None)
-            if not cwd:
-                continue
-            prompt = next((item for item in branch if qoder_prompt(item)), None)
-            prompts = reversed(branch) if complete and branch else chain(metadata, reversed(branch))
-            first = next((text for item in prompts if (text := qoder_prompt(item))), None)
-            status, native = qoder_cli_status(last)
-            updated = qoder_timestamp(last.get("timestamp")) if last else None
-            yield sid, path, qoder_session(
-                sid, cwd, title or first, status, native, last.get("uuid") if last else None,
-                updated or file_stat.st_mtime, qoder_timestamp(prompt.get("timestamp")) if prompt else None, updated,
-            )
+            cache[path] = key, row
+            if row is not None:
+                yield sid, path, row
+
+    @staticmethod
+    def cli_row(path, sid, file_stat):
+        head, branch, title, complete = qoder_transcript(path, file_stat.st_size)
+        last = branch[0] if branch else None
+        metadata = [item for item in head if qoder_main(item)]
+        cwd = next((item["cwd"] for item in chain(branch, metadata) if qoder_cwd(item.get("cwd"))), None)
+        if not cwd:
+            return None
+        prompt = next((item for item in branch if qoder_prompt(item)), None)
+        prompts = reversed(branch) if complete and branch else chain(metadata, reversed(branch))
+        first = next((text for item in prompts if (text := qoder_prompt(item))), None)
+        status, native = qoder_cli_status(last)
+        updated = qoder_timestamp(last.get("timestamp")) if last else None
+        return qoder_session(
+            sid, cwd, title or first, status, native, last.get("uuid") if last else None,
+            updated or file_stat.st_mtime, qoder_timestamp(prompt.get("timestamp")) if prompt else None, updated,
+        )
 
     def sessions(self, now):
         with self.lock:
-            desktop, hidden, cli = {}, set(), {}
+            desktop, hidden, cli, cli_cache = {}, set(), {}, {}
             errors, available = [], False
             if self.database is not None:
                 try:
@@ -625,7 +625,7 @@ class QoderReader:
                     root = directory.expanduser()
                     if not stat.S_ISDIR(root.stat().st_mode):
                         raise NotADirectoryError
-                    rows = list(self.cli_sessions(root))
+                    rows = list(self.cli_sessions(root, cli_cache))
                     available = True
                     for sid, path, row in rows:
                         if sid not in hidden and (sid not in cli or row["updatedAt"] > cli[sid][1]["updatedAt"]):
@@ -634,6 +634,7 @@ class QoderReader:
                     continue
                 except QODER_SOURCE_ERRORS as exc:
                     errors.append(("Qoder CLI 会话目录暂不可读取", exc))
+            self.cli_cache = cli_cache
             if not available:
                 self.index = {}
                 if errors:
@@ -734,7 +735,7 @@ def local_id(session_id, prefix):
 
 def direct_session(agent, sid, cwd, title, status, native, turn, updated, started, ended):
     return {
-        "id": f"{agent}:{sid}", "cwd": cwd, "title": display_title(title),
+        "id": f"{agent}:{sid}", "cwd": cwd, "title": title,
         "status": status, "nativeStatus": native, "turnId": turn,
         "updatedAt": updated, "startedAt": started,
         "completedAt": ended if status == "completed" else None,
@@ -795,8 +796,10 @@ class KimiReader:
         roots = os.environ.get("SCX_KIMI_DIRS", "~/.kimi-code/sessions")
         self.roots = [Path(path) for path in dict.fromkeys(roots.split(os.pathsep)) if path]
         self.index = {}
+        self.cache = {}
+        self.lock = threading.Lock()
 
-    def read(self, directory):
+    def read(self, directory, cache=None):
         state_path = directory / "state.json"
         wire_path = directory / "agents" / "main" / "wire.jsonl"
         try:
@@ -805,27 +808,56 @@ class KimiReader:
             if (not stat.S_ISREG(state_stat.st_mode) or not stat.S_ISREG(wire_stat.st_mode)
                     or state_stat.st_size > MAX_TRANSCRIPT_BYTES):
                 return None
-            with state_path.open("rb") as source:
-                state = qoder_json(source.read(state_stat.st_size))
+            if cache is None:
+                state = self.parse_state(state_path, state_stat)
+            else:
+                state = self.cached_file(state_path, state_stat, self.parse_state, cache)
             sid, cwd = state.get("id"), state.get("cwd")
             if (not isinstance(sid, str) or not SESSION_ID.fullmatch(sid) or state.get("archived")
                     or not qoder_cwd(cwd)):
                 return None
-            head, tail = kimi_wire(wire_path, wire_stat.st_size)
+            if cache is None:
+                wire = self.parse_wire(wire_path, wire_stat, include_answer=True)
+            else:
+                wire = self.cached_file(wire_path, wire_stat, self.parse_wire, cache)
         except (FileNotFoundError, NotADirectoryError):
             return None
 
-        title = state.get("title")
-        if not isinstance(title, str) or not title.strip():
-            title = next((text for event in kimi_events(head) if (text := kimi_prompt(event))), None)
+        prompt, turn, started, ended, native, answer = wire
+        native_title = state.get("title")
+        title = display_title(native_title) if isinstance(native_title, str) and native_title.strip() else prompt
+        status = "completed" if native == "done" else TERMINAL_STATES.get(native, "unknown")
+        created = qoder_timestamp(state.get("createdAt"))
+        updated = qoder_timestamp(state.get("updatedAt")) or wire_stat.st_mtime
+        row = direct_session(self.agent, sid, cwd, title, status, native, turn, max(updated, ended or updated),
+                             started if turn is not None else created, ended)
+        return row, answer, wire_stat.st_size > MAX_TRANSCRIPT_BYTES
 
+    def cached_file(self, path, file_stat, parse, cache):
+        key = file_stat.st_size, file_stat.st_mtime_ns
+        entry = cache.get(path) or self.cache.get(path)
+        if entry is None or entry[0] != key:
+            entry = key, parse(path, file_stat)
+        cache[path] = entry
+        return entry[1]
+
+    @staticmethod
+    def parse_state(path, file_stat):
+        with path.open("rb") as source:
+            state = qoder_json(source.read(file_stat.st_size))
+        return {field: state.get(field) for field in ("id", "cwd", "archived", "title", "createdAt", "updatedAt")}
+
+    @staticmethod
+    def parse_wire(path, file_stat, include_answer=False):
+        head, tail = kimi_wire(path, file_stat.st_size)
+        prompt = next((text for event in kimi_events(head) if (text := kimi_prompt(event))), None)
         turn = started = ended = native = None
         answer = ""
         for event in kimi_events(tail):
             kind = event.get("type")
             turn_id = event.get("turnId")
             stamp = qoder_timestamp(event.get("time"))
-            title = title or kimi_prompt(event)
+            prompt = prompt or kimi_prompt(event)
             if kind in ("turn.prompt", "agent.turn.started"):
                 if turn_id != turn or started is None:
                     started = stamp
@@ -834,44 +866,41 @@ class KimiReader:
                 reason = event.get("reason") if kind == "turn.ended" else event.get("outcome")
                 if isinstance(reason, str):
                     turn, ended, native = turn_id, stamp, reason
-            elif kind == "agent.message.appended":
+            elif include_answer and kind == "agent.message.appended":
                 envelope = as_object(event.get("message"))
                 message = as_object(envelope.get("message"))
                 if message.get("role") == "assistant":
                     answer = qoder_text(message.get("content")) or answer
-        status = "completed" if native == "done" else TERMINAL_STATES.get(native, "unknown")
-        created = qoder_timestamp(state.get("createdAt"))
-        updated = qoder_timestamp(state.get("updatedAt")) or wire_stat.st_mtime
-        row = direct_session(self.agent, sid, cwd, title, status, native, turn, max(updated, ended or updated),
-                             started if turn is not None else created, ended)
-        return row, answer, wire_stat.st_size > MAX_TRANSCRIPT_BYTES
+        return display_title(prompt), turn, started, ended, native, answer
 
     def sessions(self, now):
-        entries, available, error = {}, False, None
-        for directory in self.roots:
-            try:
-                root = directory.expanduser()
-                if not stat.S_ISDIR(root.stat().st_mode):
-                    raise NotADirectoryError
-                rows = []
-                for path in root.glob("wd_*/session_*"):
-                    if (record := self.read(path)) is not None:
-                        rows.append((path, record[0]))
-                available = True
-                for path, row in rows:
-                    previous = entries.get(row["id"])
-                    if previous is None or row["updatedAt"] > previous[1]["updatedAt"]:
-                        entries[row["id"]] = path, row
-            except FileNotFoundError:
-                continue
-            except QODER_SOURCE_ERRORS as exc:
-                error = exc
-        self.index = entries
-        if not available:
-            if error is not None:
-                raise Unavailable("Kimi 会话目录暂不可读取") from error
-            raise Absent("没有发现 Kimi 会话目录")
-        return [row for _, row in entries.values()]
+        with self.lock:
+            entries, cache, available, error = {}, {}, False, None
+            for directory in self.roots:
+                try:
+                    root = directory.expanduser()
+                    if not stat.S_ISDIR(root.stat().st_mode):
+                        raise NotADirectoryError
+                    rows = []
+                    for path in root.glob("wd_*/session_*"):
+                        if (record := self.read(path, cache)) is not None:
+                            rows.append((path, record[0]))
+                    available = True
+                    for path, row in rows:
+                        previous = entries.get(row["id"])
+                        if previous is None or row["updatedAt"] > previous[1]["updatedAt"]:
+                            entries[row["id"]] = path, row
+                except FileNotFoundError:
+                    continue
+                except QODER_SOURCE_ERRORS as exc:
+                    error = exc
+            self.cache = cache
+            self.index = entries
+            if not available:
+                if error is not None:
+                    raise Unavailable("Kimi 会话目录暂不可读取") from error
+                raise Absent("没有发现 Kimi 会话目录")
+            return [row for _, row in entries.values()]
 
     def result(self, session_id):
         found = self.index.get(session_id)
@@ -925,6 +954,30 @@ class DevinReader:
     def __init__(self):
         database = os.environ.get("SCX_DEVIN_DB", "~/.local/share/devin/cli/sessions.db")
         self.database = Path(database) if database else None
+        self.cache = {}
+        self.database_stamp = None
+        self.rows = []
+        self.lock = threading.Lock()
+
+    def database_signature(self):
+        if self.database is None:
+            raise Absent("没有发现 Devin 会话数据库")
+        path = self.database.expanduser().resolve()
+        try:
+            main = path.stat()
+        except FileNotFoundError as exc:
+            raise Absent("没有发现 Devin 会话数据库") from exc
+        if not stat.S_ISREG(main.st_mode):
+            raise OSError("Expected a regular database file")
+        # WAL commits can change the database without touching the main file.
+        wal, shm = (path.with_name(path.name + suffix) for suffix in ("-wal", "-shm"))
+        try:
+            log = wal.stat()
+            log_stamp = log.st_ino, log.st_size, log.st_mtime_ns
+        except FileNotFoundError:
+            log_stamp = None
+        identity = path, main.st_dev, main.st_ino
+        return identity, main.st_size, main.st_mtime_ns, log_stamp, shm.is_file()
 
     def connect(self):
         if self.database is None:
@@ -935,12 +988,7 @@ class DevinReader:
                 raise OSError("Expected a regular database file")
         except FileNotFoundError as exc:
             raise Absent("没有发现 Devin 会话数据库") from exc
-        wal, shm = (path.with_name(path.name + suffix) for suffix in ("-wal", "-shm"))
-        sidecars = wal.is_file() and shm.is_file()
-        if not sidecars and wal.is_file() and wal.stat().st_size:
-            raise sqlite3.OperationalError("WAL has data but the shared-memory sidecar is missing")
-        options = "?mode=ro" if sidecars else "?mode=ro&immutable=1"
-        conn = sqlite3.connect(path.as_uri() + options, uri=True, timeout=2)
+        conn = sqlite3.connect(readonly_uri(path), uri=True, timeout=2)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -986,39 +1034,60 @@ class DevinReader:
         return prompt, answer, latest, started
 
     def sessions(self, now):
-        try:
-            with closing(self.connect()) as conn:
-                conn.execute("BEGIN")
-                conn.execute(DEVIN_NODE + " LIMIT 0", (0, None, None))
-                rows = []
-                for row in conn.execute(DEVIN_SESSIONS):
-                    if not self.valid(row):
-                        continue
-                    prompt, _, latest, started = self.conversation(conn, row)
-                    native, ended, status = None, None, "unknown"
-                    if latest and latest["role"] == "assistant":
-                        reason = latest["reason"]
-                        if isinstance(reason, str):
-                            native = reason
-                            if reason in ("stop", "end_turn", "stop_sequence", "completed") and not latest["tool_calls"]:
-                                status = "completed"
-                            elif reason in TERMINAL_STATES and reason != "completed":
-                                status = TERMINAL_STATES.get(reason, "unknown")
-                        ended = qoder_timestamp(latest["message_time"]) or qoder_timestamp(latest["created_at"])
-                    title = row["title"]
-                    created = qoder_timestamp(row["created_at"])
-                    updated = qoder_timestamp(row["last_activity_at"]) or created or 0.0
-                    rows.append(direct_session(
-                        self.agent, row["id"], row["working_directory"],
-                        title if isinstance(title, str) and title.strip() else prompt, status, native,
-                        row["main_chain_id"] if isinstance(row["main_chain_id"], int) else None,
-                        updated, started or created, ended,
-                    ))
-                return rows
-        except Absent:
-            raise
-        except QODER_SOURCE_ERRORS as exc:
-            raise Unavailable("Devin 会话数据库暂不可读取") from exc
+        with self.lock:
+            try:
+                return self.read_sessions()
+            except QODER_SOURCE_ERRORS as exc:
+                self.database_stamp, self.cache, self.rows = None, {}, []
+                if isinstance(exc, Absent):
+                    raise
+                raise Unavailable("Devin 会话数据库暂不可读取") from exc
+
+    def read_sessions(self):
+        signature = self.database_signature()
+        if signature == self.database_stamp:
+            return self.rows
+        old_cache = self.cache if self.database_stamp and signature[0] == self.database_stamp[0] else {}
+        cache = {}
+        with closing(self.connect()) as conn:
+            conn.execute("BEGIN")
+            conn.execute(DEVIN_NODE + " LIMIT 0", (0, None, None))
+            rows = []
+            for row in conn.execute(DEVIN_SESSIONS):
+                if not self.valid(row):
+                    continue
+                key = row["id"], row["last_activity_at"], row["main_chain_id"]
+                activity = old_cache.get(key)
+                if activity is None:
+                    activity = self.session_activity(conn, row)
+                cache[key] = activity
+                prompt, status, native, started, ended = activity
+                title = row["title"]
+                created = qoder_timestamp(row["created_at"])
+                updated = qoder_timestamp(row["last_activity_at"]) or created or 0.0
+                rows.append(direct_session(
+                    self.agent, row["id"], row["working_directory"],
+                    display_title(title) if isinstance(title, str) and title.strip() else prompt, status, native,
+                    row["main_chain_id"] if isinstance(row["main_chain_id"], int) else None,
+                    updated, started or created, ended,
+                ))
+        self.database_stamp = signature
+        self.cache, self.rows = cache, rows
+        return rows
+
+    def session_activity(self, conn, row):
+        prompt, _, latest, started = self.conversation(conn, row)
+        native, ended, status = None, None, "unknown"
+        if latest and latest["role"] == "assistant":
+            reason = latest["reason"]
+            if isinstance(reason, str):
+                native = reason
+                if reason in ("stop", "end_turn", "stop_sequence", "completed") and not latest["tool_calls"]:
+                    status = "completed"
+                elif reason in TERMINAL_STATES and reason != "completed":
+                    status = TERMINAL_STATES.get(reason, "unknown")
+            ended = qoder_timestamp(latest["message_time"]) or qoder_timestamp(latest["created_at"])
+        return display_title(prompt), status, native, started, ended
 
     def lookup(self, conn, sid):
         row = conn.execute(DEVIN_SESSIONS + " AND id = ?", (sid,)).fetchone()
@@ -1122,16 +1191,6 @@ def is_auto_project(project):
     return str(project.get("id", "")).startswith("dir:")
 
 
-def external_session(row, project_id, agent, label):
-    return {
-        "id": row["id"], "projectId": project_id, "title": row["title"], "status": row["status"],
-        "nativeStatus": row["nativeStatus"], "turnId": row["turnId"], "updatedAt": row["updatedAt"],
-        "completedAt": row["completedAt"], "startedAt": row["startedAt"],
-        "unread": False, "unreadKnown": False, "readStateSource": "unavailable", "readRevision": None,
-        "url": None, "agent": row.get("agent", agent), "agentLabel": row.get("agentLabel", label),
-    }
-
-
 class MultiReader:
     """Codex plus any enabled direct readers, merged into one project list."""
 
@@ -1143,10 +1202,10 @@ class MultiReader:
         self.others = others
         self.roots = {}
 
-    def snapshot(self):
+    def snapshot(self, allow_unavailable=False):
         now = time.time()
         states = []
-        base = self.codex_snapshot(now, states)
+        base = self.codex_snapshot(states)
         projects, sessions = base["projects"], base["sessions"]
         explicit = [p for p in projects if not is_auto_project(p)]
         for reader in self.others:
@@ -1168,13 +1227,17 @@ class MultiReader:
             for row in rows:
                 project_id = self.project_of(row["cwd"], projects)
                 sessions.append(external_session(row, project_id, reader.agent, reader.label))
+        source = self.source(base["source"], states, now)
         if not any(s["ok"] for s in states):
             errors = [s["error"] for s in states if not s["ok"]]
-            raise Unavailable("；".join(errors) or "本机没有发现 Codex 或 Claude Code 的会话")
+            error = "；".join(errors) or "本机没有发现已启用来源的会话"
+            if not allow_unavailable:
+                raise Unavailable(error)
+            source["error"] = error
         sessions.sort(key=lambda s: s["updatedAt"] or 0, reverse=True)
-        return {"projects": projects, "sessions": sessions, "source": self.source(base["source"], states, now)}
+        return {"projects": projects, "sessions": sessions, "source": source}
 
-    def codex_snapshot(self, now, states):
+    def codex_snapshot(self, states):
         empty = {"projects": [], "sessions": [], "source": None}
         try:
             if self.codex is None or not list(self.codex.home.glob("state_*.sqlite")):
@@ -1214,7 +1277,7 @@ class MultiReader:
             "mode": "local-readonly", "updatedAt": now, "refreshSeconds": 8, "compatibilityAdapter": True,
             "readStateAvailable": False, "readStateSource": "unavailable", "limitations": [],
         })
-        source["label"] = "本机 " + " · ".join(s["label"] for s in ok)
+        source["label"] = "本机 " + (" · ".join(s["label"] for s in ok) or "个人待办")
         source["scope"] = "当前电脑 · Codex 已导入的本地项目与其他 agent 的工作目录 · 未归档主会话"
         source["sources"] = states
         source["limitations"] = list(source.get("limitations", [])) + [

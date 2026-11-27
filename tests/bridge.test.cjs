@@ -87,6 +87,15 @@ test('bridge retries ui/initialize after the host rejects it', async () => {
   assert.equal(messages.at(-1).method, 'tools/call');
 });
 
+test('only manual snapshot requests ask MCP to bypass the cache', async () => {
+  const { win, messages } = loadBridge();
+  await win.PulseHost.request('/api/snapshot');
+  assert.equal(messages.at(-1).params.arguments.refresh, undefined);
+  await win.PulseHost.request('/api/snapshot?refresh=1');
+  assert.equal(messages.at(-1).params.name, 'dashboard_snapshot');
+  assert.equal(messages.at(-1).params.arguments.refresh, true);
+});
+
 test('bridge retries ui/initialize after the first attempt times out', async () => {
   const { win, messages, timers } = loadBridge({ timeoutInitialize: true, manualTimers: true });
   const first = win.PulseHost.request('/api/bootstrap');

@@ -15,7 +15,7 @@ from urllib.parse import quote, urlencode, urlsplit
 
 from . import __version__
 from .agents import MultiReader, terminal_command
-from .data import Store, Unavailable
+from .data import CodexReader, Store, Unavailable, unread_badge
 
 ROOT = Path(__file__).resolve().parent
 
@@ -26,30 +26,48 @@ class Service:
         self.cache, self.cache_at = None, 0
         self.lock = threading.Lock()
 
+    def unread_badge(self):
+        if isinstance(self.reader, MultiReader):
+            snapshot = self.reader.codex_snapshot([])
+        elif isinstance(self.reader, CodexReader):
+            snapshot = self.reader.snapshot()
+        else:
+            return {"known": False, "count": None}
+        return unread_badge(snapshot)
+
     def snapshot(self, force=False):
         with self.lock:
-            if force or self.cache is None or time.time() - self.cache_at > 3:
-                self.cache = self.reader.snapshot()
-                self.cache_at = time.time()
+            if force or self.cache is None or time.monotonic() - self.cache_at > 3:
+                try:
+                    if isinstance(self.reader, MultiReader):
+                        self.cache = self.reader.snapshot(allow_unavailable=True)
+                    else:
+                        self.cache = self.reader.snapshot()
+                except Unavailable as exc:
+                    self.cache = {"projects": [], "sessions": [], "source": {
+                        "updatedAt": time.time(), "refreshSeconds": 8, "readStateAvailable": False,
+                        "scope": "当前电脑 · 个人待办", "limitations": [str(exc)], "error": str(exc),
+                    }}
+                self.cache_at = time.monotonic()
             snapshot = self.store.enrich(json.loads(json.dumps(self.cache)))
             snapshot["source"]["canStartTodoInCodex"] = sys.platform == "darwin" and os.environ.get("SCX_DISABLE_OPEN") != "1"
             return snapshot
 
-    def session(self, ident):
-        result = next((s for s in self.snapshot()["sessions"] if s["id"] == ident), None)
+    def session(self, ident, force=False):
+        result = next((s for s in self.snapshot(force=force)["sessions"] if s["id"] == ident), None)
         if not result:
             raise ValueError("会话不存在或不属于已导入项目")
         return result
 
     def action(self, action, values):
         if action == "todo":
-            return self.store.save_todo(values, self.snapshot(), values.get("id"))
+            return self.store.save_todo(values, self.snapshot(force=True), values.get("id"))
         if action == "start-todo":
             return self.start_todo_in_codex(values.get("id"))
         if action == "delete-todo":
             self.store.delete_todo(values.get("id"))
         elif action == "acknowledge":
-            s = self.session(values.get("id"))
+            s = self.session(values.get("id"), force=True)
             # Reject stale previews: acknowledging A must not acknowledge a new B.
             if values.get("turnId") != s["turnId"] or values.get("readRevision") != s["readRevision"]:
                 raise ValueError("会话已有新结果，请刷新后再确认")
@@ -57,17 +75,17 @@ class Service:
                 raise ValueError("本轮尚未完成")
             self.store.acknowledge(s)
         elif action == "pin":
-            if values.get("id") not in {p["id"] for p in self.snapshot()["projects"]}:
+            if values.get("id") not in {p["id"] for p in self.snapshot(force=True)["projects"] if not p.get("unavailable")}:
                 raise ValueError("项目不存在")
             self.store.pin(values["id"], values.get("pinned"))
         elif action == "open":
-            return self.open(self.session(values.get("id")))
+            return self.open(self.session(values.get("id"), force=True))
         else:
             raise ValueError("未知操作")
         return {"ok": True}
 
     def start_todo_in_codex(self, ident):
-        snapshot = self.snapshot()
+        snapshot = self.snapshot(force=True)
         if not snapshot["source"]["canStartTodoInCodex"]:
             raise ValueError("当前环境无法从待办打开 Codex")
         todo = next((item for item in snapshot["todos"] if item["id"] == ident), None)
@@ -161,7 +179,8 @@ def make_handler(service, token):
             self.wfile.write(body)
 
         def do_GET(self):
-            path = urlsplit(self.path).path
+            url = urlsplit(self.path)
+            path = url.path
             # A user may follow a localhost link from another app or website.
             # Public static UI can be navigated to; cross-site data reads cannot.
             if not self.allowed(sensitive=path.startswith('/api/')):
@@ -172,7 +191,7 @@ def make_handler(service, token):
                 if path == "/api/bootstrap":
                     return self.send(200, {"token": token, "data": service.snapshot()})
                 if path == "/api/snapshot":
-                    return self.send(200, service.snapshot())
+                    return self.send(200, service.snapshot(force=url.query == "refresh=1"))
                 if path.startswith("/api/sessions/"):
                     s = service.session(path.rsplit("/", 1)[-1])
                     return self.send(200, {"session": s, "result": service.reader.result(s["id"])})

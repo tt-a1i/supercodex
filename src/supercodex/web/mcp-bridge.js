@@ -48,6 +48,7 @@
       if (body) return tool('dashboard_action', { action: path.slice('/api/'.length), values: body });
       if (path === '/api/bootstrap') return { token: 'mcp-host', data: await tool('dashboard_snapshot') };
       if (path === '/api/snapshot') return tool('dashboard_snapshot');
+      if (path === '/api/snapshot?refresh=1') return tool('dashboard_snapshot', { refresh: true });
       if (path.startsWith('/api/sessions/')) return tool('dashboard_session', { sessionId: decodeURIComponent(path.split('/').pop()) });
       if (path === '/api/export') {
         const data = await tool('dashboard_snapshot');

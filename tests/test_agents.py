@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -85,6 +86,16 @@ class AgentsTest(unittest.TestCase):
 
     def tearDown(self):
         self.env.stop()
+
+    def test_external_session_normalizes_invalid_timestamps(self):
+        for value in (float("nan"), float("inf"), None):
+            with self.subTest(value=value):
+                row = {"id": "qoder:s1", "title": "Title", "status": "unknown",
+                       "nativeStatus": None, "turnId": None, "updatedAt": value,
+                       "completedAt": None, "startedAt": None}
+                session = agents_module.external_session(row, "p1", "qoder", "Qoder")
+                self.assertTrue(math.isfinite(session["updatedAt"]))
+                self.assertEqual(session["updatedAt"], 0.0)
 
     def transcript(self, cwd, records, mtime=None, sid=None, config=None):
         sid = sid or str(uuid.uuid4())
@@ -237,9 +248,9 @@ class AgentsTest(unittest.TestCase):
     def test_claude_sessions_join_codex_projects_and_keep_project_unread_known(self):
         (self.codex_home / ".codex-global-state.json").write_text(json.dumps({"local-projects": {"p1": {"name": "Repo", "rootPaths": [str(self.repo)]}}}))
         import sqlite3
-        with sqlite3.connect(self.codex_home / "state_5.sqlite") as db:
+        with closing(sqlite3.connect(self.codex_home / "state_5.sqlite")) as db, db:
             db.execute("CREATE TABLE threads(id TEXT, cwd TEXT, title TEXT, updated_at INTEGER, archived INTEGER)")
-        with sqlite3.connect(self.codex_home / "thread_history_1.sqlite") as db:
+        with closing(sqlite3.connect(self.codex_home / "thread_history_1.sqlite")) as db, db:
             db.execute("CREATE TABLE thread_turns(thread_id TEXT,turn_id TEXT,status TEXT,started_at INTEGER,completed_at INTEGER,rollout_ordinal INTEGER)")
         cwd = str(self.repo / "pkg")
         sid = self.transcript(cwd, lambda s: [prompt(s, cwd, "看看"), answer(s, cwd, "好了")])
@@ -442,6 +453,25 @@ class AgentsTest(unittest.TestCase):
                     self.assertEqual(row["title"], "First prompt")
                 self.assertEqual(reader.result(row["id"])["text"], expected)
 
+    def test_qoder_cli_cache_reparses_changed_files_and_prunes_deleted_files(self):
+        sid, cwd = str(uuid.uuid4()), str(self.repo)
+        first = prompt(sid, cwd, "First title")
+        path = self.qoder_cli(sid, [first])
+        reader = QoderReader()
+        with mock.patch.object(agents_module, "qoder_transcript", wraps=agents_module.qoder_transcript) as parse:
+            self.assertEqual(reader.sessions(STAMP)[0]["title"], "First title")
+            stamp = path.stat()
+            reader.sessions(STAMP + 8)
+            self.assertEqual(parse.call_count, 1)
+            path.write_bytes(path.read_bytes().replace(b"First title", b"Other title"))
+            os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1_000_000))
+            self.assertEqual(path.stat().st_size, stamp.st_size)
+            self.assertEqual(reader.sessions(STAMP + 9)[0]["title"], "Other title")
+            self.assertEqual(parse.call_count, 2)
+            path.unlink()
+            self.assertEqual(reader.sessions(STAMP + 10), [])
+            self.assertEqual(reader.cli_cache, {})
+
     def test_qoder_cli_reads_a_long_reply_with_a_total_byte_budget(self):
         sid, cwd = str(uuid.uuid4()), str(self.repo)
         first = prompt(sid, cwd, "First prompt")
@@ -591,6 +621,28 @@ class AgentsTest(unittest.TestCase):
         conn.execute("INSERT INTO message_nodes VALUES (?, ?, ?, ?, ?)",
                      (sid.removeprefix("devin:"), node, parent,
                       raw if raw is not None else json.dumps(payload), STAMP + node))
+
+    def test_kimi_cache_checks_both_state_and_wire_and_prunes_deleted_files(self):
+        _, wire = self.kimi_session([kimi_prompt("Initial prompt")], title="Old")
+        reader = KimiReader()
+        with (mock.patch.object(reader, "parse_state", wraps=reader.parse_state) as parse_state,
+              mock.patch.object(reader, "parse_wire", wraps=reader.parse_wire) as parse_wire):
+            self.assertEqual(reader.sessions(STAMP)[0]["title"], "Old")
+            reader.sessions(STAMP + 8)
+            self.assertEqual((parse_state.call_count, parse_wire.call_count), (1, 1))
+            state = wire.parents[2] / "state.json"
+            state.write_bytes(state.read_bytes().replace(b'"Old"', b'"Renamed"'))
+            self.assertEqual(reader.sessions(STAMP + 9)[0]["title"], "Renamed")
+            self.assertEqual((parse_state.call_count, parse_wire.call_count), (2, 1))
+            stamp = wire.stat()
+            with wire.open("a") as stream:
+                stream.write(json.dumps({"type": "turn.ended", "turnId": 1, "reason": "done"}) + "\n")
+            os.utime(wire, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            self.assertEqual(reader.sessions(STAMP + 10)[0]["status"], "completed")
+            self.assertEqual((parse_state.call_count, parse_wire.call_count), (2, 2))
+            wire.unlink()
+            self.assertEqual(reader.sessions(STAMP + 11), [])
+            self.assertEqual(reader.cache, {})
 
     def test_kimi_discovery_status_and_visible_result(self):
         completed, _ = self.kimi_session([
@@ -756,6 +808,36 @@ class AgentsTest(unittest.TestCase):
             with self.subTest(sid=sid):
                 self.assertEqual(reader.result(sid)["text"], agents_module.QODER_NO_ANSWER)
 
+    def test_devin_cache_reopens_changed_database_and_walks_only_changed_chains(self):
+        db = self.devin_db()
+        first, second = self.devin_session(db), self.devin_session(db)
+        for sid in (first, second):
+            self.devin_node(db, sid, 2, None, "assistant", "Answer", reason="stop")
+        db.commit()
+        reader = DevinReader()
+        with (mock.patch.object(reader, "conversation", wraps=reader.conversation) as walk,
+              mock.patch.object(reader, "connect", wraps=reader.connect) as connect):
+            self.assertEqual(len(reader.sessions(STAMP)), 2)
+            reader.sessions(STAMP + 8)
+            self.assertEqual(walk.call_count, 2)
+            self.assertEqual(connect.call_count, 1)
+            self.devin_node(db, first, 3, 2, "assistant", "New answer", reason="failed")
+            db.execute("UPDATE sessions SET main_chain_id = 3 WHERE id = ?", (first.removeprefix("devin:"),))
+            db.commit()
+            rows = {r["id"]: r for r in reader.sessions(STAMP + 9)}
+            self.assertEqual(rows[first]["status"], "failed")
+            self.assertEqual(rows[second]["status"], "completed")
+            self.assertEqual(walk.call_count, 3)
+            self.assertEqual(connect.call_count, 2)
+            db.execute("UPDATE sessions SET last_activity_at = last_activity_at + 1 WHERE id = ?",
+                       (second.removeprefix("devin:"),))
+            db.execute("UPDATE sessions SET hidden = 1 WHERE id = ?", (first.removeprefix("devin:"),))
+            db.commit()
+            row, = reader.sessions(STAMP + 10)
+            self.assertEqual(row["updatedAt"], STAMP + 21)
+            self.assertEqual(walk.call_count, 4)
+            self.assertEqual(len(reader.cache), 1)
+
     def test_devin_bounds_result_and_reads_wal_without_creating_sidecars(self):
         db = self.devin_db()
         sid = self.devin_session(db)
@@ -892,9 +974,9 @@ class AgentsTest(unittest.TestCase):
         self.assertEqual((snap["sessions"], snap["projects"]), ([], []))
         (self.codex_home / ".codex-global-state.json").write_text(json.dumps({"local-projects": {"p1": {"name": "Repo", "rootPaths": [cwd]}}}))
         import sqlite3
-        with sqlite3.connect(self.codex_home / "state_5.sqlite") as db:
+        with closing(sqlite3.connect(self.codex_home / "state_5.sqlite")) as db, db:
             db.execute("CREATE TABLE threads(id TEXT, cwd TEXT, title TEXT, updated_at INTEGER, archived INTEGER)")
-        with sqlite3.connect(self.codex_home / "thread_history_1.sqlite") as db:
+        with closing(sqlite3.connect(self.codex_home / "thread_history_1.sqlite")) as db, db:
             db.execute("CREATE TABLE thread_turns(thread_id TEXT,turn_id TEXT,status TEXT,started_at INTEGER,completed_at INTEGER,rollout_ordinal INTEGER)")
         # A folder the user imported into Codex counts even when it is under a temp folder.
         self.assertEqual(len(self.reader().snapshot()["sessions"]), 1)

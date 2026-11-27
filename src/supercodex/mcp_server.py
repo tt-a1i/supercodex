@@ -6,7 +6,7 @@ import sys
 import threading
 
 from . import __version__
-from .branding import entrypoint_icons, has_unread
+from .branding import entrypoint_icons
 from .data import Unavailable
 from .launch import launch
 from .server import Service
@@ -22,7 +22,7 @@ TOOLS = [
     {"name": "open_dashboard", "description": "Start or reuse the local SuperCodex dashboard and return its URL for opening in a Codex browser panel.", "inputSchema": schema(), "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}},
     {"name": "list_projects", "description": "Read local projects with counts of running sessions, completed unread results, and open personal todos: Codex imported projects plus the working folders of enabled direct readers such as Claude Code. Does not read conversation text.", "inputSchema": schema(), "annotations": {"readOnlyHint": True, "openWorldHint": False}},
     {"name": "list_sessions", "description": "List local non-archived main conversations from Codex and enabled direct readers such as Claude Code (see each session's agent), optionally filtered by project and running/completed/unread/failed/unknown status. Only Codex has a read state; completion describes a turn, not a whole project.", "inputSchema": schema({"projectId": STRING, "status": {"type": "string", "enum": ["all", "running", "completed", "unread", "failed", "interrupted", "unknown"]}, "offset": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}}), "annotations": {"readOnlyHint": True, "openWorldHint": False}},
-    {"name": "list_todos", "description": "Read personal todos, optionally filtered by exact todo ID, project, or conversation.", "inputSchema": schema({"id": STRING, "projectId": STRING, "sessionId": STRING}), "annotations": {"readOnlyHint": True, "openWorldHint": False}},
+    {"name": "list_todos", "description": "Read personal todos, optionally filtered by exact todo ID, project, conversation, or status.", "inputSchema": schema({"id": STRING, "projectId": STRING, "sessionId": STRING, "status": {"type": "string", "enum": ["all", "todo", "doing", "done"]}}), "annotations": {"readOnlyHint": True, "openWorldHint": False}},
     {"name": "save_todo", "description": "Create or update a personal todo bound to a project and optionally a session within it. Supply id to edit. Never changes any agent's conversation data.", "inputSchema": schema({"id": STRING, "title": STRING, "projectId": STRING, "sessionId": {"type": ["string", "null"]}, "priority": {"type": "string", "enum": ["high", "normal", "low"]}, "status": {"type": "string", "enum": ["todo", "doing", "done"]}, "dueDate": {"type": ["string", "null"], "description": "YYYY-MM-DD, or null for no deadline"}}), "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
 ]
 
@@ -35,7 +35,7 @@ TOOLS[0]['_meta'] = {
     'openai/ui': {'entrypoints': [{'type': 'global'}, {'type': 'thread'}]},
 }
 TOOLS += [
-    {'name': 'dashboard_snapshot', 'description': 'Refresh the private dashboard state.', 'inputSchema': schema(), 'annotations': {'readOnlyHint': True, 'openWorldHint': False}, '_meta': {'ui': {'visibility': ['app']}, 'openai/widgetAccessible': True}},
+    {'name': 'dashboard_snapshot', 'description': 'Read the private dashboard state. Set refresh to bypass the short source cache.', 'inputSchema': schema({'refresh': {'type': 'boolean'}}), 'annotations': {'readOnlyHint': True, 'openWorldHint': False}, '_meta': {'ui': {'visibility': ['app']}, 'openai/widgetAccessible': True}},
     {'name': 'dashboard_session', 'description': 'Read the selected conversation final answer.', 'inputSchema': schema({'sessionId': STRING}, ['sessionId']), 'annotations': {'readOnlyHint': True, 'openWorldHint': False}, '_meta': {'ui': {'visibility': ['app']}, 'openai/widgetAccessible': True}},
     {'name': 'dashboard_action', 'description': 'Apply an explicit user action from the dashboard.', 'inputSchema': schema({'action': {'type': 'string', 'enum': ['todo', 'start-todo', 'delete-todo', 'acknowledge', 'pin', 'open']}, 'values': {'type': 'object'}}, ['action', 'values']), 'annotations': {'readOnlyHint': False, 'destructiveHint': True, 'openWorldHint': False}, '_meta': {'ui': {'visibility': ['app']}, 'openai/widgetAccessible': True}},
 ]
@@ -63,9 +63,24 @@ def call(service, name, args):
     if name == 'dashboard_session':
         selected = service.session(args.get('sessionId'))
         return {'session': selected, 'result': service.reader.result(selected['id'])}
-    snapshot = service.snapshot(force=True)
     if name == 'dashboard_snapshot':
-        return snapshot
+        refresh = args.get('refresh', False)
+        if not isinstance(refresh, bool):
+            raise ValueError("Invalid refresh flag")
+        return service.snapshot(force=refresh)
+    if name == "list_todos":
+        status = args.get("status", "all")
+        if status not in definition["inputSchema"]["properties"]["status"]["enum"]:
+            raise ValueError("Invalid todo status")
+        if "id" in args and args["id"] is None:
+            return {"todos": []}
+        return {"todos": service.store.list_todos(
+            id=args.get("id"), project_id=args.get("projectId") or None,
+            session_id=args.get("sessionId") or None, status=None if status == "all" else status,
+        )}
+    if name == "save_todo":
+        return service.action("todo", args)
+    snapshot = service.snapshot(force=True)
     if name == "list_projects":
         return {"projects": snapshot["projects"], "source": snapshot["source"]}
     if name == "list_sessions":
@@ -81,15 +96,6 @@ def call(service, name, args):
         if type(offset) is not int or type(limit) is not int or offset < 0 or not 1 <= limit <= 100:
             raise ValueError("Invalid pagination")
         return {"sessions": items[offset:offset + limit], "total": len(items), "nextOffset": offset + limit if offset + limit < len(items) else None}
-    if name == "list_todos":
-        return {"todos": [
-            todo for todo in snapshot["todos"]
-            if ("id" not in args or todo["id"] == args["id"])
-            and (not args.get("projectId") or todo["projectId"] == args["projectId"])
-            and (not args.get("sessionId") or todo["sessionId"] == args["sessionId"])
-        ]}
-    if name == "save_todo":
-        return service.store.save_todo(args, snapshot, args.get("id"))
 
 
 class EntrypointState:
@@ -102,10 +108,10 @@ class EntrypointState:
     def read(self):
         with self.lock:
             try:
-                unread = has_unread(self.service.snapshot())
+                badge = self.service.unread_badge()
+                unread = badge["known"] and bool(badge["count"])
             except (Unavailable, sqlite3.Error, OSError):
-                # A broken store must not kill the watcher or keep a stale
-                # badge lit: report no badge and keep polling.
+                # Clear an unread badge when the Codex source becomes unavailable.
                 unread = False
             changed = self.previous is not None and self.previous != unread
             self.previous = unread

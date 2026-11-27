@@ -43,21 +43,27 @@ def _open(uri):
     return conn
 
 
+def readonly_uri(path: Path):
+    path = path.resolve()
+    uri = path.as_uri() + "?mode=ro"
+    wal, shm = (path.with_name(path.name + suffix) for suffix in ("-wal", "-shm"))
+    if wal.is_file() and shm.is_file():
+        return uri
+    try:
+        wal_size = wal.stat().st_size
+    except FileNotFoundError:
+        wal_size = 0
+    if wal_size:
+        raise sqlite3.OperationalError("WAL has data but the shared-memory sidecar is missing")
+    # SQLite can create sidecars even with mode=ro. With no WAL content, the
+    # main file contains all committed data and can be opened as immutable.
+    return uri + "&immutable=1"
+
+
 def readonly(path: Path):
     if not path.is_file():
         raise Unavailable(f"找不到本机 Codex 数据文件：{path.name}")
-    uri = path.resolve().as_uri()
-    try:
-        return _open(uri + "?mode=ro")
-    except sqlite3.OperationalError:
-        # A WAL-mode database whose -wal/-shm files were removed when the app
-        # exited cannot be opened with mode=ro: SQLite would have to create the
-        # shared-memory file. With no -wal content the main file is complete,
-        # so reading it as immutable is exact and still never writes.
-        wal = path.with_name(path.name + "-wal")
-        if wal.exists() and wal.stat().st_size:
-            raise
-        return _open(uri + "?immutable=1")
+    return _open(readonly_uri(path))
 
 
 def finite_timestamp(value):
@@ -276,6 +282,13 @@ class CodexReader:
             return {"text": "本轮尚无最终答复，可以跳转到原对话查看进展。", "truncated": False}
 
 
+def unread_badge(snapshot):
+    known = (snapshot.get("source") or {}).get("readStateAvailable") is True
+    count = sum(s["unreadKnown"] and s["unread"] for s in snapshot["sessions"]
+                if s.get("agent", "codex") == "codex") if known else None
+    return {"known": known, "count": count}
+
+
 class Store:
     def __init__(self, directory=None):
         self.directory = Path(directory or os.environ.get("SCX_DATA_DIR") or Path.home() / ".local/share/supercodex")
@@ -288,6 +301,7 @@ class Store:
                   due_date TEXT, status TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS acknowledgements (session_id TEXT PRIMARY KEY, turn_id TEXT, read_revision TEXT);
                 CREATE TABLE IF NOT EXISTS project_preferences (project_id TEXT PRIMARY KEY, pinned INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS project_names (project_id TEXT PRIMARY KEY, name TEXT NOT NULL);
             """)
             db.commit()
         self.path.chmod(0o600)
@@ -297,28 +311,47 @@ class Store:
         db.row_factory = sqlite3.Row
         return db
 
+    def list_todos(self, *, id=None, project_id=None, session_id=None, status=None):
+        filters = {"id": id, "project_id": project_id, "session_id": session_id, "status": status}
+        conditions = {column: value for column, value in filters.items() if value is not None}
+        where = " WHERE " + " AND ".join(f"{column}=?" for column in conditions) if conditions else ""
+        with closing(self.connect()) as db:
+            return [self.todo_row(r) for r in db.execute(
+                f"SELECT * FROM todos{where} ORDER BY created_at DESC", tuple(conditions.values())
+            )]
+
     def enrich(self, snapshot):
         with closing(self.connect()) as db:
             todos = [self.todo_row(r) for r in db.execute("SELECT * FROM todos ORDER BY created_at DESC")]
             ack = {r["session_id"]: r for r in db.execute("SELECT * FROM acknowledgements")}
             pinned = {r[0] for r in db.execute("SELECT project_id FROM project_preferences WHERE pinned=1")}
+            names = dict(db.execute("SELECT project_id, name FROM project_names"))
+        todo_counts = {}
+        for todo in todos:
+            ident = todo["projectId"]
+            todo_counts[ident] = todo_counts.get(ident, 0) + (todo["status"] != "done")
+        project_ids = {p["id"] for p in snapshot["projects"]}
+        snapshot["projects"].extend(
+            {"id": ident, "name": names.get(ident, "暂不可用的项目"), "roots": [], "unavailable": True}
+            for ident in todo_counts if ident not in project_ids
+        )
+        sessions_by_project = {}
         for s in snapshot["sessions"]:
+            sessions_by_project.setdefault(s["projectId"], []).append(s)
             a = ack.get(s["id"])
             s["acknowledged"] = bool(a and a["turn_id"] == s["turnId"] and a["read_revision"] == s["readRevision"])
             # Processing a result and reading it in Codex are separate states.
             s["needsReview"] = s["status"] == "completed" and s["unreadKnown"] and s["unread"]
         for p in snapshot["projects"]:
-            items = [s for s in snapshot["sessions"] if s["projectId"] == p["id"]]
-            p.update({"pinned": p["id"] in pinned, "sessionCount": len(items), "running": sum(s["status"] == "running" for s in items), "unread": sum(s["needsReview"] for s in items), "failed": sum(s["status"] == "failed" for s in items), "todoCount": sum(t["projectId"] == p["id"] and t["status"] != "done" for t in todos), "updatedAt": max((s["updatedAt"] or 0 for s in items), default=0)})
+            items = sessions_by_project.get(p["id"], ())
+            p.update({"pinned": p["id"] in pinned, "sessionCount": len(items), "running": sum(s["status"] == "running" for s in items), "unread": sum(s["needsReview"] for s in items), "failed": sum(s["status"] == "failed" for s in items), "todoCount": todo_counts.get(p["id"], 0), "updatedAt": max((s["updatedAt"] or 0 for s in items), default=0)})
             # Only Codex has a read state. Other agents' sessions neither count as
             # unread nor make the whole project's unread count unknown.
             p["unreadKnown"] = all(s["unreadKnown"] for s in items if s.get("agent", "codex") == "codex")
         snapshot["todos"] = todos
         # The entrypoint badge follows unread chats regardless of their current
         # turn status. The existing completed-unread inbox keeps its own count.
-        known = snapshot.get("source", {}).get("readStateAvailable") is True
-        snapshot["unreadBadge"] = {"known": known, "count":
-            sum(s["unreadKnown"] and s["unread"] for s in snapshot["sessions"]) if known else None}
+        snapshot["unreadBadge"] = unread_badge(snapshot)
         return snapshot
 
     @staticmethod
@@ -358,7 +391,8 @@ class Store:
                 if not isinstance(project_id, str) or not project_id:
                     raise ValueError("请选择已导入的项目")
                 retained_project = old and old['projectId'] == project_id
-                if not retained_project and project_id not in {p["id"] for p in snapshot["projects"]}:
+                project = next((p for p in snapshot["projects"] if p["id"] == project_id and not p.get("unavailable")), None)
+                if not retained_project and project is None:
                     raise ValueError("请选择已导入的项目")
                 session = v.get("sessionId") or None
                 retained_session = old and retained_project and old['sessionId'] == session
@@ -377,6 +411,8 @@ class Store:
                         raise ValueError("截止日期格式应为 YYYY-MM-DD")
                 ident, now = todo_id or str(uuid.uuid4()), time.time()
                 db.execute("INSERT OR REPLACE INTO todos VALUES (?,?,?,?,?,?,?,?,?)", (ident, title, project_id, session, priority, due, status, old["createdAt"] if old else now, now))
+                if project and project.get("name"):
+                    db.execute("INSERT OR REPLACE INTO project_names VALUES (?,?)", (project_id, project["name"]))
                 row = self.todo_row(db.execute("SELECT * FROM todos WHERE id=?", (ident,)).fetchone())
                 db.execute("COMMIT")
                 return row
