@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/images/supercodex.png" width="100%" alt="SuperCodex">
+  <img src="assets/supercodex.png" width="100%" alt="SuperCodex">
 </p>
 
 <p align="center">
@@ -9,7 +9,7 @@
 
 <p align="center">
   <a href="#快速安装">快速安装</a> ·
-  <a href="docs/guide.md">使用指南</a> ·
+  <a href="#使用与配置">使用与配置</a> ·
   <a href="CHANGELOG.md">版本记录</a> ·
   <a href="LICENSE">MIT</a>
 </p>
@@ -23,9 +23,9 @@
 <details>
 <summary>查看项目总览与关联待办截图</summary>
 
-![项目总览，按项目查看会话状态](docs/images/project-overview.png)
+![项目总览，按项目查看会话状态](assets/project-overview.png)
 
-![关联待办，设置优先级和截止日期](docs/images/linked-todos.png)
+![关联待办，设置优先级和截止日期](assets/linked-todos.png)
 
 </details>
 
@@ -54,7 +54,37 @@ claude plugin install supercodex@supercodex
 
 </details>
 
-默认只读取 Codex，可按需[启用 Claude Code、Qoder、Kimi 和 Devin](docs/guide.md#数据来源)。插件只读访问会话，待办和置顶信息单独保存在本机。
+## 使用与配置
+
+默认只读本机 Codex 会话。待办和置顶单独保存在 `~/.local/share/supercodex/`。通过 MCP 查询时，调用工具的客户端会收到查询结果。
+
+<details>
+<summary>接入 Claude Code、Qoder、Kimi 和 Devin</summary>
+
+为插件进程设置环境变量 `SCX_SOURCES=codex,claude,qoder,kimi,devin`，只保留需要的来源，重启插件后按来源筛选。只有 Codex 计入未读。
+
+点击标题可回到 Codex 原对话，其他来源可在终端恢复。Qoder 需要匹配的 CLI 记录。若 Codex 桌面端已停止更新旧版 JSON，未读和部分会话归属可能滞后。
+
+</details>
+
+<details>
+<summary>在 macOS 上从待办继续工作</summary>
+
+在项目详情点「开始」。关联了 Codex 会话时，插件会打开原对话并复制指令，粘贴后发送即可。只关联项目时，插件会新建对话并预填指令。发送后，Codex 通过插件将待办标为进行中。
+
+</details>
+
+<details>
+<summary>更新 Codex 插件或在本地预览</summary>
+
+```sh
+codex plugin marketplace upgrade supercodex
+codex plugin add supercodex@supercodex
+```
+
+更新后完整重启桌面应用。也可以在仓库根目录运行 `PYTHONPATH=src python3 -m supercodex`，在浏览器打开 `http://127.0.0.1:4318`。
+
+</details>
 
 ## 下一步
 
@@ -62,4 +92,4 @@ claude plugin install supercodex@supercodex
 
 ---
 
-基于 [Project Pulse](https://github.com/saberc8/codex-project-pulse)（MIT）独立开发，与 OpenAI 无隶属关系。
+基于 [Project Pulse](https://github.com/saberc8/codex-project-pulse)（MIT）独立开发，与 OpenAI 无隶属关系。 [第三方许可](src/supercodex/web/vendor/README.md)

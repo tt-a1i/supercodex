@@ -5,9 +5,15 @@ SuperCodex 目前是本地项目面板，支持查看会话、回到原对话和
 ## 开始工作
 
 - 从用户要完成的事出发，独立判断。对照源码、测试和实际宿主检查假设。先验证风险最大的环节，再决定是否引入抽象。
-- 按需阅读[产品方向](docs/vision.md)、[架构与接口边界](docs/architecture.md)、[面板设计](docs/design.md)和[使用指南](docs/guide.md)。变更持久约定时更新对应文档。
+- 文档保持精简。安装和用法写在 [README](README.md)，开发约定写在本文件，版本变化写在 [CHANGELOG](CHANGELOG.md)。实现细节优先用代码和测试表达。仅为长期维护需要新增独立文档，临时调研、计划和验收流水默认不入库。
 - 仓库根目录即插件根目录。运行代码放在 `src/supercodex/`，前端在其 `web/` 下，品牌资源放在 `assets/`。避免重复源码和兼容符号链接。保留无关改动。
 - 优先使用当前环境可用的专用工具和公开接口。按任务选择模型、技能和验证方式，明确说明无法验证的部分。
+
+## 开发重点
+
+- 先在隔离的 Codex 项目里验证能否找对历史会话、并行续接任务、只干预指定轮次，并把结果带回同一入口。分别验证面板收到事件和主对话收到回复。
+- 读取与控制分开。新增只读来源在 `src/supercodex/agents.py` 的 `READER_FACTORIES` 注册。能读取或打开会话，不代表插件有权限向其派发任务。
+- 面板优先显示需要用户决定的事项。沿用中性色、紧凑导航和自适应布局，颜色只表达状态。将来增加关系图时，与列表共用任务状态。
 
 ## 不可破坏的边界
 
@@ -25,8 +31,8 @@ SuperCodex 目前是本地项目面板，支持查看会话、回到原对话和
 | 文档 | 核对相对链接、命令和功能声明，执行 `git diff --check` |
 | 数据、协议、安装 | `python3 -m unittest discover -s tests -v` |
 | 前端 | 对改动的脚本执行 `node --check`，运行 `node --test tests/*.test.cjs` |
-| 界面 | 自行启动预览，检查桌面、面板和窄屏的布局与交互，在[验收记录](docs/design-qa.md)中写明实测范围 |
+| 界面 | 自行启动预览，检查桌面、面板和窄屏的布局与交互，在交付说明中区分网页预览和宿主实测 |
 
 发行时同步 `plugin.json`、`.codex-plugin/plugin.json`、`.claude-plugin/plugin.json`、`src/supercodex/__init__.py` 和 `src/supercodex/web/mcp-bridge.js` 的版本。原生 UI 资源 URI 包含发行版本。纯文档变更无需升版。
 
-按[使用指南](docs/guide.md)安装 `supercodex@supercodex`。分别核实磁盘副本、运行进程和宿主画面，勿擅自重启用户的应用。打包排除 Git 元数据、缓存、日志、运行数据和密钥。清理安装副本前核实 `installedPath`，不得删除源码仓库的 `.git`。提交前移除本机路径、真实会话内容和未脱敏截图。
+按 [README](README.md#快速安装) 安装 `supercodex@supercodex`。分别核实磁盘副本、运行进程和宿主画面，勿擅自重启用户的应用。打包排除 Git 元数据、缓存、日志、运行数据和密钥。清理安装副本前核实 `installedPath`，不得删除源码仓库的 `.git`。提交前移除本机路径、真实会话内容和未脱敏截图。
